@@ -34,6 +34,9 @@ MAX_STREAMS = 128  # Includes closed streams: bounded deduplication tombstones.
 MAX_SESSIONS = 16
 HEARTBEAT = 1.0
 DEAD_TRANSPORT = 4.0
+ACK_STALL_TIMEOUT = 8.0
+ACK_STALL_RETRY = 5.0
+ACK_STALL_HOLDOFF = 30.0
 VERSION = 5
 
 
@@ -260,6 +263,7 @@ class Session:
         self.inflight = {}
         self.ever_sent = set()
         self.sent_on = {}
+        self.awaiting_ack_since = None
         self.windows = {}
         self.rx_queue = asyncio.Queue(FRAME_WINDOW)
         self.incoming = None
@@ -376,6 +380,7 @@ class Session:
         self.detached_at = None
         self.last_seen = time.monotonic()
         self.sent_on.clear()
+        self.awaiting_ack_since = None
         for stream in self.streams.values():
             if stream.rx_delivered:
                 self.advertise_window(stream)
@@ -392,6 +397,7 @@ class Session:
         if writer is not None and self.writer is writer:
             abort(writer)
             self.writer = None
+            self.awaiting_ack_since = None
             self.detached_at = time.monotonic()
             self.srtl.last_data = 0
             self.srtl_changed.set()
@@ -442,6 +448,8 @@ class Session:
                     break
                 if seq not in self.inflight or self.sent_on.get(seq) == self.transport_id:
                     continue
+                if self.awaiting_ack_since is None:
+                    self.awaiting_ack_since = time.monotonic()
                 self.sent_on[seq] = self.transport_id
                 if seq in self.ever_sent:
                     self.replayed += 1
@@ -451,6 +459,11 @@ class Session:
                 event("frame_sent", logging.DEBUG, session=tag(self.sid), path=self.path,
                       seq=seq, stream=frame["stream"], offset=frame.get("offset", 0))
                 await self.send(frame)
+
+    def ack_wait(self, now):
+        if self.awaiting_ack_since is None:
+            return 0.0
+        return now - self.awaiting_ack_since
 
     async def watchdog(self):
         while not self.closed:
@@ -469,7 +482,8 @@ class Session:
                 self.last_metrics = now
                 event("session_metrics", session=tag(self.sid), path=self.path,
                       tx_seq=self.tx_seq, rx_seq=self.rx_seq, queued=self.pending.qsize(),
-                      inflight=len(self.inflight), rx_queued=self.rx_queue.qsize(),
+                      inflight=len(self.inflight), ack_wait_ms=round(self.ack_wait(now) * 1000, 2),
+                      rx_queued=self.rx_queue.qsize(),
                       buffered_bytes=sum(len(s.rx_buffer) for s in self.streams.values()),
                       delivered_bytes=sum(s.rx_delivered for s in self.streams.values()),
                       credit_blocked_streams=sum(not s.reset and not s.local_fin and s.tx >= s.tx_limit
@@ -554,6 +568,9 @@ class Session:
                     self.sent_on.pop(pending_seq, None)
                     self.ever_sent.discard(pending_seq)
             self.tx_acked = seq
+            # Credit-blocked/queued data is not awaiting an ACK. An advancing
+            # cumulative ACK resets the stall timer for remaining sent records.
+            self.awaiting_ack_since = time.monotonic() if self.sent_on else None
             event("frame_acked", logging.DEBUG, session=tag(self.sid), path=self.path,
                   seq=seq, stream=frame["stream"], offset=expected)
             self.changed.set()
@@ -980,6 +997,8 @@ class AdaptiveClient:
         self.runner = None
         self.probing = None
         self.retry_at = 0
+        self.stall_retry_at = 0
+        self.elective_switch_after = 0
         self.quarantined = set()
         self.measure_changed = asyncio.Event()
         self.switch_lock = asyncio.Lock()
@@ -1094,6 +1113,31 @@ class AdaptiveClient:
         self.retry_at = time.monotonic() + .5
         return False
 
+    async def recover_ack_stall(self, now):
+        # Ping/pong may still be healthy. Only act on a lack of ACK progress
+        # on this channel and keep it open until the alternative commits.
+        timeout = max(ACK_STALL_TIMEOUT, 8 * (self.session.rtt_ms or 0) / 1000)
+        if now < self.stall_retry_at or self.session.ack_wait(now) < timeout:
+            return False
+        candidates = [
+            (stats.score(kind, now), kind)
+            for kind, stats in self.selector.stats.items()
+            if kind != self.active and kind not in self.quarantined
+        ]
+        if not candidates:
+            return False
+        score, kind = min(candidates)
+        if score == float("inf"):
+            return False
+        self.stall_retry_at = now + ACK_STALL_RETRY
+        event("ack_stall", logging.WARNING, session=tag(self.session.sid),
+              path=self.active, candidate=kind, ack_wait_ms=round(self.session.ack_wait(now) * 1000, 2))
+        if await self.switch(kind, "ack_stall", expected_generation=self.session.next_generation):
+            # A recently stalled path can still score well on small probes.
+            self.elective_switch_after = time.monotonic() + ACK_STALL_HOLDOFF
+            return True
+        return False
+
     async def run(self):
         next_probe = 0
         try:
@@ -1130,7 +1174,10 @@ class AdaptiveClient:
                         await self.probing
                     self.probing = None
                     measured = True
-                if measured and self.session.rtt_samples and now >= self.retry_at:
+                if await self.recover_ack_stall(now):
+                    continue
+                if (measured and self.session.rtt_samples
+                        and now >= max(self.retry_at, self.elective_switch_after)):
                     desired, reason = self.selector.choose(self.active)
                     if desired and desired != self.active:
                         await self.switch(desired, reason,

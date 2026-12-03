@@ -31,6 +31,7 @@ EVENT_NAMES = {
     "connect_attempt": "Установка канала", "connect_failed": "Не удалось подключиться",
     "transport_attached": "Канал установлен", "transport_lost": "Канал прерван",
     "path_probe": "Проверка пути", "path_selected": "Выбран путь",
+    "ack_stall": "Нет подтверждений передачи",
     "candidate_quarantined": "Путь отклонён проверкой безопасности",
     "session_metrics": "Показатели сессии", "session_closed": "Сессия завершена",
     "srtl_configured": "Настройка SRTL", "connection_rejected": "Соединение отклонено",

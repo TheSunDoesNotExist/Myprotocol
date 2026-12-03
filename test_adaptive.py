@@ -291,6 +291,46 @@ class AdaptiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(self.session.replayed, 0)
         self.assertGreater(self.session.writer.protocol.receive_window.consumed, BUFFER_LIMIT)
 
+    async def test_ack_stall_with_live_heartbeat_fails_over_without_duplicate_delivery(self):
+        server_session = self.manager.sessions[self.session.sid]
+        send = server_session.send
+        ack_dropped = asyncio.Event()
+        pong_after_drop = asyncio.Event()
+
+        async def stall_tcp_ack(frame):
+            if server_session.path == "tcp":
+                if frame["type"] == "ack" and frame["offset"] > 0:
+                    ack_dropped.set()
+                    return
+                if frame["type"] == "pong" and ack_dropped.is_set():
+                    pong_after_drop.set()
+            await send(frame)
+
+        server_session.send = stall_tcp_ack
+        reader, writer = await self.local_connect()
+        try:
+            async def slower_alternative(*args):
+                return [1000, 1000, 1000]  # Cannot win an ordinary RTT-based switch.
+
+            with patch("tunnel.probe", side_effect=slower_alternative), patch(
+                    "tunnel.ACK_STALL_TIMEOUT", 1.25, create=True):
+                payload = os.urandom(256 * 1024)
+                writer.write(payload)
+                await writer.drain()
+                await asyncio.wait_for(pong_after_drop.wait(), 4)
+                await base.eventually(lambda: self.controller.active == "udp", timeout=4)
+                self.assertEqual(await asyncio.wait_for(reader.readexactly(len(payload)), 5), payload)
+                self.assertEqual(self.connections, 1)
+                self.assertIs(self.manager.sessions[self.session.sid], server_session)
+                self.assertGreater(self.session.replayed, 0)
+                marker = b"still the same socket"
+                writer.write(marker)
+                await writer.drain()
+                self.assertEqual(await asyncio.wait_for(reader.readexactly(len(marker)), 5), marker)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
     async def test_candidate_certificate_failure_preserves_authenticated_path(self):
         async def bad_probe(kind, *args):
             if kind == "udp":

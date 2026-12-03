@@ -1,7 +1,7 @@
-name: Fedora 44 client
+name: Windows and Fedora 44 clients
 on:
   push:
-    branches: [codex/desktop-client, codex/client-access, codex/connect-first, codex/unslop-client]
+    branches: [codex/desktop-client, codex/client-access, codex/connect-first, codex/unslop-client, codex/client-0.3.2]
   workflow_dispatch:
 permissions:
   contents: read
@@ -48,5 +48,47 @@ jobs:
           path: |
             .local/dist/myownvpn-client-*.rpm
             .local/dist/myownvpn-client-*.rpm.sha256
+          if-no-files-found: error
+          retention-days: 14
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+          architecture: x64
+      - name: Install pinned Python dependencies
+        run: |
+          New-Item -ItemType Directory -Force .local | Out-Null
+          python -m pip install --require-hashes --only-binary=:all: --no-deps -r desktop/requirements.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install --require-hashes --only-binary=:all: -r desktop/build-requirements.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip check
+      - name: Protocol and desktop client regression checks
+        run: python -m unittest -v test_adaptive test_desktop test_desktop_gui
+      - name: Build Windows portable ZIP
+        run: python desktop/build.py
+      - name: Exercise extracted Windows application
+        run: |
+          $archive = Get-ChildItem .local/dist/Myownvpn-Windows-x86_64-v*.zip | Select-Object -First 1
+          if (-not $archive) { throw 'Windows client archive missing' }
+          Expand-Archive -LiteralPath $archive.FullName -DestinationPath .local/smoke
+          $exe = Resolve-Path .local/smoke/Myownvpn/Myownvpn.exe
+          $process = Start-Process -FilePath $exe -Wait -PassThru -ArgumentList '--data-dir', '.local/smoke/profile', '--snapshot', '.local/smoke/installed.png'
+          if ($process.ExitCode -ne 0 -or -not (Test-Path .local/smoke/installed.png)) {
+            throw "Bundled Windows client did not render its test snapshot (exit $($process.ExitCode))"
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: myownvpn-windows-x86_64
+          path: |
+            .local/dist/Myownvpn-Windows-x86_64-v*.zip
+            .local/dist/Myownvpn-Windows-x86_64-v*.zip.sha256
           if-no-files-found: error
           retention-days: 14
