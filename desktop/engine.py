@@ -10,7 +10,8 @@ import time
 
 from diagnostics import FIELDS, JsonFormatter, LOG, configure, event
 from desktop.profiles import valid_key
-from transports import quic_config, shutdown_channels, tls_client
+from transports import (SecurityError, connection_stage, error_metadata, quic_config,
+                        shutdown_channels, tls_client)
 from tunnel import AdaptiveClient, CHUNK, Session
 
 
@@ -98,62 +99,79 @@ class Engine:
     def _run(self, profile, key, ca):
         try:
             asyncio.run(self.serve(profile, key, ca))
+        except SecurityError as error:
+            details = dict(reason="security_verification_failed", **error_metadata(error))
+            event("client_error", logging.ERROR, **details)
+            self.publish("error", details)
         except (OSError, ValueError, RuntimeError) as error:
-            reason = "port_unavailable" if isinstance(error, OSError) and getattr(error, "errno", None) in (13, 48, 98, 10013, 10048) else "connection_setup_failed"
-            event("client_error", logging.ERROR, reason=reason)
-            self.publish("error", {"reason": reason})
-        except Exception:
-            event("client_error", logging.ERROR, reason="internal_error")
-            self.publish("error", {"reason": "internal_error"})
+            stage = getattr(error, "stage", None)
+            reason = ("certificate_configuration_failed" if stage == "ca_load" else
+                      "port_unavailable" if stage == "local_bind" and isinstance(error, OSError)
+                      and error.errno in (13, 48, 98, 10013, 10048) else "connection_setup_failed")
+            details = dict(reason=reason, **error_metadata(error))
+            event("client_error", logging.ERROR, **details)
+            self.publish("error", details)
+        except Exception as error:
+            details = dict(reason="internal_error", **error_metadata(error))
+            event("client_error", logging.ERROR, **details)
+            self.publish("error", details)
         finally:
             self.loop = self.stop_event = self.session = None
             self.publish("stopped", {})
 
     async def serve(self, profile, key, ca):
         from cryptography import x509
-        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives import hashes, serialization
         import hmac
         import pathlib
-        trusted = x509.load_pem_x509_certificate(pathlib.Path(ca).read_bytes())
-        if not hmac.compare_digest(trusted.fingerprint(hashes.SHA256()).hex(), profile.ca_sha256):
-            self.publish("error", {"reason": "security_verification_failed"})
-            return
+        with connection_stage(None, "ca_load"):
+            pem = pathlib.Path(ca).read_bytes()
+            trusted = x509.load_pem_x509_certificate(pem)
+            if not hmac.compare_digest(trusted.fingerprint(hashes.SHA256()).hex(), profile.ca_sha256):
+                raise SecurityError("CA fingerprint mismatch")
+            # Only the certificate whose fingerprint was checked is trusted.
+            # Appending another root to the PEM must not expand the trust set.
+            pem = trusted.public_bytes(serialization.Encoding.PEM)
+            context = tls_client(cadata=pem)
+            quic = quic_config(cadata=pem, hostname=profile.server)
         self.loop = asyncio.get_running_loop()
         self.stop_event = asyncio.Event()
         if self.stopping:
             self.stop_event.set()
-        context = tls_client(str(ca))
-        quic = quic_config(ca=str(ca), hostname=profile.server)
         endpoints = {kind: (profile.server, profile.port) for kind in ("tcp", "udp") if profile.transport in ("auto", kind)}
         session = self.session = Session(srtl=self.srtl)
         controller = AdaptiveClient(session, endpoints, key, context, profile.server, quic, interval=5)
         local = None
         runner = waiter = None
         started = time.monotonic()
-        connected_once = False
         previous_time, previous_rx, previous_tx = started, 0, 0
+
+        def path_states(now):
+            paths = {}
+            for kind, stat in controller.selector.stats.items():
+                fresh = now - stat.measured <= 15
+                paths[kind] = dict(available=stat.available and fresh, measured=stat.attempts > 0,
+                    quarantined=kind in controller.quarantined,
+                    rtt_ms=round(stat.rtt_ms, 1) if stat.available and fresh else None,
+                    jitter_ms=round(stat.jitter_ms, 1), failure_rate=round(stat.failure_rate, 3),
+                    **controller.failures.get(kind, {}))
+            return paths
+
         try:
-            local = await asyncio.start_server(session.accept_local, "127.0.0.1", profile.local_port, limit=CHUNK)
+            with connection_stage(None, "local_bind"):
+                local = await asyncio.start_server(session.accept_local, "127.0.0.1", profile.local_port, limit=CHUNK)
             runner = asyncio.create_task(controller.run())
             waiter = asyncio.create_task(self.stop_event.wait())
             event("client_started", endpoint=profile.address, local_endpoint=f"127.0.0.1:{profile.local_port}", mode=profile.transport)
             while not self.stop_event.is_set() and not session.closed and not runner.done():
                 now = time.monotonic()
                 alive = session.writer is not None and controller.runner is not None and not controller.runner.done()
-                connected_once = connected_once or alive
                 elapsed = max(.001, now - previous_time)
-                paths = {}
-                for kind, stat in controller.selector.stats.items():
-                    fresh = now - stat.measured <= 15
-                    paths[kind] = dict(available=stat.available and fresh, measured=stat.attempts > 0,
-                                       quarantined=kind in controller.quarantined,
-                                       rtt_ms=round(stat.rtt_ms, 1) if stat.available and fresh else None,
-                                       jitter_ms=round(stat.jitter_ms, 1), failure_rate=round(stat.failure_rate, 3))
-                self.publish("state", dict(status="connected" if alive else "reconnecting" if connected_once else "connecting",
+                self.publish("state", dict(status="connected" if alive else "reconnecting" if session.connected_once else "connecting",
                     path=controller.active if alive else None, tx_bytes=session.tx_bytes, rx_bytes=session.rx_bytes,
                     tx_rate=max(0, session.tx_bytes - previous_tx) / elapsed,
                     rx_rate=max(0, session.rx_bytes - previous_rx) / elapsed,
-                    uptime=int(now - started), paths=paths, srtl=session.srtl.enabled,
+                    uptime=int(now - started), paths=path_states(now), srtl=session.srtl.enabled,
                     streams=sum(not stream.reset and not (stream.local_fin and stream.remote_fin) for stream in session.streams.values())))
                 previous_time, previous_rx, previous_tx = now, session.rx_bytes, session.tx_bytes
                 done, _ = await asyncio.wait((runner, waiter), timeout=1, return_when=asyncio.FIRST_COMPLETED)
@@ -163,8 +181,10 @@ class Engine:
                 await runner
             if not self.stop_event.is_set():
                 reason = ("security_verification_failed" if session.reason in ("no_authenticated_path", "security_verification_failed") else
-                          "session_expired" if connected_once else "connection_timeout")
-                self.publish("error", {"reason": reason})
+                          "connection_timeout" if session.reason == "connection deadline expired" else
+                          "session_expired" if session.reason in ("resume deadline expired", "server no longer holds this session") else
+                          "protocol_error")
+                self.publish("error", dict(reason=reason, paths=path_states(time.monotonic())))
         finally:
             if local:
                 local.close()

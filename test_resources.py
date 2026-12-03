@@ -3,7 +3,7 @@
 import asyncio
 import contextlib
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import test_tunnel as base
 import transports
@@ -64,6 +64,34 @@ class ResourceTests(unittest.IsolatedAsyncioTestCase):
             writer.close()
             with contextlib.suppress(OSError):
                 await writer.wait_closed()
+
+    async def test_tcp_connect_and_tls_timeout_have_distinct_stages(self):
+        with patch("transports.asyncio.open_connection", new=AsyncMock(side_effect=ConnectionRefusedError(10061, "private address"))):
+            with self.assertRaises(ConnectionRefusedError) as refused:
+                await open_channel("tcp", self.endpoint, self.context, "localhost", key="a" * 64)
+        self.assertEqual(refused.exception.stage, "tcp_connect")
+        self.assertEqual(refused.exception.errno, 10061)
+        pending = set()
+        async def stall(reader, writer):
+            task = asyncio.current_task()
+            pending.add(task)
+            try:
+                await reader.read()
+            finally:
+                writer.close()
+                pending.discard(task)
+        server = await asyncio.start_server(stall, "127.0.0.1", 0)
+        try:
+            with patch("transports.TLS_HANDSHAKE_TIMEOUT", .1):
+                with self.assertRaises(TimeoutError) as timeout:
+                    await open_channel("tcp", server.sockets[0].getsockname()[:2], self.context, "localhost", key="a" * 64)
+            self.assertEqual(timeout.exception.stage, "tls_handshake")
+        finally:
+            server.close()
+            await server.wait_closed()
+            for task in list(pending):
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
 
     async def test_new_session_without_ready_is_reclaimed_immediately(self):
         reader, writer = await open_channel("tcp", self.endpoint, self.context, "localhost", key="a" * 64)

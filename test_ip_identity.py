@@ -6,6 +6,9 @@ import pathlib
 import ssl
 import tempfile
 import unittest
+from unittest.mock import patch
+
+from OpenSSL.crypto import Error as OpenSSLError
 
 from aioquic.buffer import Buffer
 from aioquic.tls import pull_client_hello
@@ -95,6 +98,38 @@ class IPIdentityTests(unittest.IsolatedAsyncioTestCase):
                 await open_channel(kind, remote, self.context, "127.0.0.2",
                     quic_config(ca=self.files["ca-cert.pem"], hostname="127.0.0.2"), key="a" * 64)
         self.assertFalse(self.manager.sessions)
+
+    async def test_ca_is_snapshotted_before_either_transport_connects(self):
+        pem = self.files["ca-cert.pem"].read_bytes()
+        ca = pathlib.Path(self.temp.name) / "snapshot-ca.pem"
+        ca.write_bytes(pem)
+        context = tls_client(cadata=pem)
+        config = quic_config(ca=ca, hostname="127.0.0.1")
+        ca.unlink()
+        self.assertIsNone(config.cafile)
+        self.assertEqual(config.cadata, pem)
+        for kind, remote in self.endpoints.items():
+            _, writer = await open_channel(kind, remote, context, "127.0.0.1", config, key="a" * 64)
+            writer.close()
+        with self.assertRaises(FileNotFoundError):
+            quic_config(ca=ca, hostname="127.0.0.1")
+
+    async def test_quic_verifier_exception_reaches_caller_without_callback_error(self):
+        loop = asyncio.get_running_loop()
+        previous = loop.get_exception_handler()
+        errors = []
+        loop.set_exception_handler(lambda _loop, context: errors.append(context))
+        config = quic_config(ca=self.files["ca-cert.pem"], hostname="127.0.0.1")
+        started = loop.time()
+        try:
+            with patch("aioquic.tls.verify_certificate", side_effect=OpenSSLError("private verifier details")):
+                with self.assertRaises(SecurityError) as caught:
+                    await open_channel("udp", self.endpoints["udp"], self.context, "127.0.0.1", config, key="a" * 64)
+            self.assertEqual(caught.exception.stage, "quic_handshake")
+            self.assertLess(loop.time() - started, 2)
+            self.assertFalse(errors)
+        finally:
+            loop.set_exception_handler(previous)
 
     async def test_ip_only_identity_preserves_data_across_tcp_udp_tcp(self):
         certificate = x509.load_pem_x509_certificate(self.files["server-cert.pem"].read_bytes())

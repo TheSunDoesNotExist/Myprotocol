@@ -224,6 +224,49 @@ class DesktopServerCase(unittest.IsolatedAsyncioTestCase):
 
 
 class DesktopEngineTests(DesktopServerCase):
+    async def test_appended_ca_cannot_expand_profile_trust(self):
+        other = generate(pathlib.Path(self.temp.name) / "untrusted", ["127.0.0.1"])
+        self.tcp.context = tls_server(other["server-cert.pem"], other["server-key.pem"])
+        self.udp._configuration = quic_config(cert=other["server-cert.pem"], key=other["server-key.pem"])
+        ca = self.files["ca-cert.pem"]
+        ca.write_bytes(ca.read_bytes() + other["ca-cert.pem"].read_bytes())
+        self.engine.start(self.profile, "a" * 64, ca)
+        result = await self.wait_event("error")
+        self.assertEqual(result["reason"], "security_verification_failed")
+        self.assertTrue(all(path["quarantined"] for path in result["paths"].values()))
+        self.assertEqual(self.target_count, 0)
+
+    async def test_busy_local_port_retains_bind_error_category(self):
+        self.engine.start(replace(self.profile, local_port=self.port), "a" * 64, self.files["ca-cert.pem"])
+        result = await self.wait_event("error")
+        self.assertEqual(result["reason"], "port_unavailable")
+        self.assertEqual(result["stage"], "local_bind")
+
+    async def test_missing_ca_is_a_configuration_error_before_network(self):
+        self.engine.start(self.profile, "a" * 64, pathlib.Path(self.temp.name) / "missing.pem")
+        result = await self.wait_event("error")
+        self.assertEqual(result["reason"], "certificate_configuration_failed")
+        self.assertEqual(result["stage"], "ca_load")
+        self.assertEqual(result["error_type"], "FileNotFoundError")
+        self.assertEqual(self.target_count, 0)
+
+    async def test_authenticated_invalid_welcome_is_a_protocol_error(self):
+        from http_carrier import accept_http
+        from tunnel import read_frame, write_frame
+        async def incompatible(reader, writer):
+            try:
+                if await accept_http(reader, writer, "a" * 64):
+                    await read_frame(reader)
+                    await write_frame(writer, dict(type="welcome", version=4))
+            finally:
+                writer.close()
+        self.server.accept = incompatible
+        self.engine.start(replace(self.profile, transport="tcp"), "a" * 64, self.files["ca-cert.pem"])
+        result = await self.wait_event("error")
+        self.assertEqual(result["reason"], "protocol_error")
+        self.assertEqual(result["paths"]["tcp"]["stage"], "hello_ready")
+        self.assertEqual(self.target_count, 0)
+
     async def test_adapter_transfers_data_and_toggles_srtl_on_same_application_socket(self):
         self.engine.start(self.profile, "a" * 64, self.files["ca-cert.pem"])
         await self.wait_event("state", lambda data: data["status"] == "connected")

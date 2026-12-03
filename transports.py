@@ -2,8 +2,12 @@
 
 import asyncio
 import contextlib
+import pathlib
 import socket
 import ssl
+
+from cryptography import x509
+from OpenSSL.crypto import Error as OpenSSLError
 
 from diagnostics import event
 from http_carrier import (AUTHORITY, CONTROL_LIMIT, H3_ALPN, HTTP_ALPN, PAGE,
@@ -24,6 +28,7 @@ from aioquic.h3.events import DataReceived, HeadersReceived
 
 ALPN = HTTP_ALPN
 CONNECT_TIMEOUT = 3.0
+TLS_HANDSHAKE_TIMEOUT = 5.0
 BUFFER_LIMIT = 96 * 1024
 SEND_LIMIT = 256 * 1024
 AUTH_TIMEOUT = 5.0
@@ -54,11 +59,40 @@ class SecurityError(Exception):
     """A certificate, authenticated peer, or negotiated protocol was rejected."""
 
 
-def tls_client(ca):
+def _ca_data(ca, cadata):
+    if (ca is None) == (cadata is None):
+        raise ValueError("Exactly one CA source is required")
+    pem = pathlib.Path(ca).read_bytes() if cadata is None else cadata
+    if not isinstance(pem, bytes) or not x509.load_pem_x509_certificates(pem):
+        raise ValueError("Invalid CA certificate")
+    return pem
+
+
+def error_metadata(error, stage=None):
+    # Exception messages can contain remote input, paths or credentials.
+    return dict(stage=getattr(error, "stage", None) or stage,
+                error_type=type(error).__name__, error_code=getattr(error, "errno", None))
+
+
+@contextlib.contextmanager
+def connection_stage(kind, stage):
+    event("connection_stage_started", path=kind, stage=stage)
+    try:
+        yield
+    except Exception as error:
+        if not getattr(error, "stage", None):
+            error.stage = stage
+        event("connection_stage_failed", path=kind, **error_metadata(error))
+        raise
+    else:
+        event("connection_stage_complete", path=kind, stage=stage)
+
+
+def tls_client(ca=None, *, cadata=None):
     # SSLContext avoids create_default_context's SSLKEYLOGFILE environment hook.
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.minimum_version = ssl.TLSVersion.TLSv1_3
-    context.load_verify_locations(cafile=str(ca))
+    context.load_verify_locations(cadata=_ca_data(ca, cadata).decode("ascii"))
     context.set_alpn_protocols([ALPN])
     return context
 
@@ -71,7 +105,7 @@ def tls_server(cert, key):
     return context
 
 
-def quic_config(*, ca=None, hostname=None, cert=None, key=None):
+def quic_config(*, ca=None, cadata=None, hostname=None, cert=None, key=None):
     config = QuicConfiguration(is_client=cert is None, alpn_protocols=[H3_ALPN],
                                idle_timeout=8, max_data=BUFFER_LIMIT + 3 * CONTROL_LIMIT,
                                max_stream_data=BUFFER_LIMIT, server_name=hostname)
@@ -81,7 +115,9 @@ def quic_config(*, ca=None, hostname=None, cert=None, key=None):
         config.load_cert_chain(str(cert), str(key))
     else:
         config.verify_mode = ssl.CERT_REQUIRED
-        config.load_verify_locations(cafile=str(ca))
+        # aioquic defers cafile reads to its datagram callback. Snapshot and
+        # validate the CA now, so filesystem failures cannot masquerade as RTT.
+        config.load_verify_locations(cadata=_ca_data(ca, cadata))
     return config
 
 
@@ -259,6 +295,7 @@ class TunnelQuicProtocol(QuicConnectionProtocol):
         self.owns_socket = False
         self.disposed = False
         self.security_failure = False
+        self.handshake_error = None
         self.handshake_complete = False
         self.negotiated_alpn = None
         self.cipher = None
@@ -309,8 +346,24 @@ class TunnelQuicProtocol(QuicConnectionProtocol):
     def datagram_received(self, data, addr):
         if self.disposed:
             return
-        super().datagram_received(data, addr)
+        try:
+            super().datagram_received(data, addr)
+        except OpenSSLError:
+            # A local verifier failure must reach wait_connected(), not disappear
+            # into asyncio's callback logger (a frozen GUI has no stderr).
+            self.handshake_error = SecurityError("QUIC certificate verifier failed")
+            self.security_failure = True
+            for future in (self._connected_waiter, self.response_waiter):
+                if future is not None and not future.done():
+                    future.set_exception(self.handshake_error)
+            self.close(error_code=0x100, reason_phrase="certificate verifier failed")
+            self.transmit()
         self.send_changed.set()
+
+    async def wait_connected(self):
+        if self.handshake_error is not None:
+            raise self.handshake_error
+        await super().wait_connected()
 
     def transmit(self):
         if not self.disposed:
@@ -630,8 +683,6 @@ async def serve_tcp(manager, address, context, *, kind="tcp", ech=False):
 
 async def open_channel(kind, endpoint, context, hostname, quic=None, key=None):
     requested_kind = kind
-    event("transport_handshake_started", path=kind, endpoint=str(endpoint),
-          stage="tls_handshake" if kind == "tcp" else "quic_handshake")
     gateway = getattr(context, "ech_gateway", None)
     if gateway is not None:
         if gateway.process.returncode is not None or kind not in gateway.endpoints:
@@ -640,32 +691,44 @@ async def open_channel(kind, endpoint, context, hostname, quic=None, key=None):
         kind = "tcp"  # Inner TLS over the ECH-protected TCP or HTTP/3 byte stream.
     if kind == "tcp":
         connect_timeout = CONNECT_TIMEOUT * 3 if gateway is not None else CONNECT_TIMEOUT
+        tls_timeout = TLS_HANDSHAKE_TIMEOUT * 3 if gateway is not None else TLS_HANDSHAKE_TIMEOUT
         if (context.verify_mode != ssl.CERT_REQUIRED or not context.check_hostname
                 or context.minimum_version < ssl.TLSVersion.TLSv1_3
                 or context.keylog_filename is not None):
             raise SecurityError("unsafe TLS client configuration")
-        try:
+        with connection_stage(requested_kind, "tcp_connect"):
             reader, raw = await asyncio.wait_for(asyncio.open_connection(
-                *endpoint, ssl=context, server_hostname=hostname,
-                limit=BUFFER_LIMIT, ssl_handshake_timeout=connect_timeout,
-                ssl_shutdown_timeout=1, happy_eyeballs_delay=0.25, interleave=1), connect_timeout)
-        except ssl.SSLCertVerificationError as exc:
-            raise SecurityError("certificate verification failed") from exc
-        if raw.get_extra_info("ssl_object").selected_alpn_protocol() != ALPN:
-            raw.close()
-            raise SecurityError("ALPN mismatch")
+                *endpoint, limit=BUFFER_LIMIT, happy_eyeballs_delay=0.25,
+                interleave=1), connect_timeout)
+        try:
+            with connection_stage(requested_kind, "tls_handshake"):
+                event("transport_handshake_started", path=requested_kind,
+                      endpoint=str(endpoint), stage="tls_handshake")
+                try:
+                    # No application bytes are written to the raw TCP stream.
+                    await asyncio.wait_for(raw.start_tls(context, server_hostname=hostname,
+                        ssl_handshake_timeout=tls_timeout), tls_timeout)
+                except ssl.SSLCertVerificationError as exc:
+                    raise SecurityError("certificate verification failed") from exc
+                secured = raw.get_extra_info("ssl_object")
+                if secured is None or secured.version() != "TLSv1.3" or secured.selected_alpn_protocol() != ALPN:
+                    raise SecurityError("TLS policy mismatch")
+        except BaseException:
+            raw.transport.abort()
+            raise
         writer = SecureWriter(raw)
         writer.kind, writer.ech = requested_kind, gateway is not None
         event("transport_handshake_complete", path=requested_kind, stage="tls_handshake", tls="TLSv1.3")
         try:
             if key is not None:
-                event("carrier_handshake_started", path=requested_kind, stage="https_connect")
-                await connect_http(reader, writer, key)
+                with connection_stage(requested_kind, "https_connect"):
+                    event("carrier_handshake_started", path=requested_kind, stage="https_connect")
+                    try:
+                        await connect_http(reader, writer, key)
+                    except CarrierRejected as exc:
+                        raise SecurityError("HTTP CONNECT rejected") from exc
                 event("carrier_handshake_complete", path=requested_kind, stage="https_connect")
             return reader, writer
-        except CarrierRejected as exc:
-            writer.close()
-            raise SecurityError("HTTP CONNECT rejected") from exc
         except BaseException:
             writer.close()
             raise
@@ -673,8 +736,9 @@ async def open_channel(kind, endpoint, context, hostname, quic=None, key=None):
             or quic.server_name != hostname or quic.secrets_log_file is not None
             or quic.session_ticket is not None or quic.quic_logger is not None):
         raise SecurityError("invalid secure UDP configuration")
-    infos = await asyncio.wait_for(asyncio.get_running_loop().getaddrinfo(
-        *endpoint, type=socket.SOCK_DGRAM), CONNECT_TIMEOUT)
+    with connection_stage(kind, "address_resolve"):
+        infos = await asyncio.wait_for(asyncio.get_running_loop().getaddrinfo(
+            *endpoint, type=socket.SOCK_DGRAM), CONNECT_TIMEOUT)
     candidates = []
     for family, _, _, _, remote in infos:
         if family in (socket.AF_INET, socket.AF_INET6) and (family, remote) not in candidates:
@@ -753,14 +817,17 @@ async def open_udp_address(family, remote, quic, key):
         local_addr=("::" if family == socket.AF_INET6 else "0.0.0.0", 0))
     protocol.owns_socket = True
     try:
-        protocol.connect(remote)
-        await asyncio.wait_for(protocol.wait_connected(), CONNECT_TIMEOUT)
-        if protocol.security_failure or protocol.negotiated_alpn != H3_ALPN:
-            raise SecurityError("QUIC security policy")
+        with connection_stage("udp", "quic_handshake"):
+            event("transport_handshake_started", path="udp", endpoint=str(remote), stage="quic_handshake")
+            protocol.connect(remote)
+            await asyncio.wait_for(protocol.wait_connected(), CONNECT_TIMEOUT)
+            if protocol.security_failure or protocol.negotiated_alpn != H3_ALPN:
+                raise SecurityError("QUIC security policy")
         event("transport_handshake_complete", path="udp", stage="quic_handshake", tls="TLSv1.3")
         if key is not None:
-            event("carrier_handshake_started", path="udp", stage="http3_connect")
-            reader, raw = await protocol.open_http(key)
+            with connection_stage("udp", "http3_connect"):
+                event("carrier_handshake_started", path="udp", stage="http3_connect")
+                reader, raw = await protocol.open_http(key)
             event("carrier_handshake_complete", path="udp", stage="http3_connect")
         else:
             # Low-level QUIC access for ordinary HTTP clients / adversarial tests.
@@ -777,7 +844,11 @@ async def open_udp_address(family, remote, quic, key):
         protocol.close()
         await protocol.cleanup_socket()
         if protocol.security_failure:
-            raise SecurityError("QUIC certificate or handshake verification failed") from exc
+            error = protocol.handshake_error or SecurityError("QUIC certificate or handshake verification failed")
+            error.stage = getattr(exc, "stage", None) or "quic_handshake"
+            if error is exc:
+                raise
+            raise error from exc
         raise
 
 

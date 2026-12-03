@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import ssl
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -67,7 +68,9 @@ class PolicyTests(unittest.TestCase):
             self.assertNotIn(value, output.getvalue())
 
     def test_no_key_logging_and_no_quic_zero_rtt(self):
-        config = quic_config(ca="unused", hostname="localhost")
+        from ip_cert import generate
+        with tempfile.TemporaryDirectory() as folder:
+            config = quic_config(ca=generate(folder, ["127.0.0.1"])["ca-cert.pem"], hostname="127.0.0.1")
         self.assertEqual(config.verify_mode, ssl.CERT_REQUIRED)
         self.assertIsNone(config.secrets_log_file)
         self.assertIsNone(config.session_ticket)

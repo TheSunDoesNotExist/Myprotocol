@@ -1,7 +1,7 @@
 name: Windows and Fedora 44 clients
 on:
   push:
-    branches: [codex/desktop-client, codex/client-access, codex/connect-first, codex/unslop-client, codex/client-0.3.2]
+    branches: [codex/desktop-client, codex/client-access, codex/connect-first, codex/unslop-client, codex/client-0.3.2, codex/connection-diagnostics]
   workflow_dispatch:
 permissions:
   contents: read
@@ -71,7 +71,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pip check
       - name: Protocol and desktop client regression checks
-        run: python -m unittest -v test_adaptive test_desktop test_desktop_gui
+        run: python -m unittest -v test_adaptive test_desktop test_desktop_gui test_ip_identity test_resources
       - name: Build Windows portable ZIP
         run: python desktop/build.py
       - name: Exercise extracted Windows application
@@ -80,7 +80,7 @@ jobs:
           if (-not $archive) { throw 'Windows client archive missing' }
           Expand-Archive -LiteralPath $archive.FullName -DestinationPath .local/smoke
           $exe = Resolve-Path .local/smoke/Myownvpn/Myownvpn.exe
-          $process = Start-Process -FilePath $exe -Wait -PassThru -ArgumentList '--data-dir', '.local/smoke/profile', '--snapshot', '.local/smoke/installed.png'
+          $process = Start-Process -FilePath $exe -WindowStyle Hidden -Wait -PassThru -ArgumentList '--data-dir', '.local/smoke/profile', '--snapshot', '.local/smoke/installed.png'
           if ($process.ExitCode -ne 0 -or -not (Test-Path .local/smoke/installed.png)) {
             throw "Bundled Windows client did not render its test snapshot (exit $($process.ExitCode))"
           }

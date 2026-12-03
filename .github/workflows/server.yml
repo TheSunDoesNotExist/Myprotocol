@@ -1,7 +1,7 @@
 name: Debian server
 on:
   push:
-    branches: [codex/debian12, codex/install-progress, codex/connect-first]
+    branches: [codex/debian12, codex/install-progress, codex/connect-first, codex/connection-diagnostics]
   workflow_dispatch:
 permissions:
   contents: read

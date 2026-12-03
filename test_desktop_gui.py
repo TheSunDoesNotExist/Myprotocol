@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from test_desktop import DesktopServerCase, make_package
+from desktop.vault import VaultError
 
 try:
     from PySide6.QtCore import Qt, QPoint
@@ -134,6 +135,26 @@ class DesktopGuiTests(DesktopServerCase):
                                        paths={"tcp": dict(available=False, rtt_ms=None)}))
         self.assertEqual(self.window.path_rows["tcp"].note.text(), "Активен · измеряем задержку")
         self.assertEqual(self.window.figures["rtt"].text(), "—")
+
+    async def test_failed_path_results_survive_stop_and_reset_on_new_attempt(self):
+        paths = {"tcp": dict(reason="timeout", stage="tcp_connect", measured=True),
+                 "udp": dict(reason="security_verification_failed", stage="quic_handshake", quarantined=True)}
+        self.engine.publish("state", dict(status="connecting", paths=paths))
+        self.engine.publish("error", dict(reason="connection_timeout", paths=paths))
+        self.engine.publish("stopped", {})
+        self.window.poll()
+        self.assertIn("TCP-подключение", self.window.path_rows["tcp"].note.text())
+        self.assertIn("тайм-аут", self.window.path_rows["tcp"].note.text())
+        self.assertEqual(self.window.path_rows["udp"].note.text(), "Проверка отклонена")
+        self.window.profiles = [self.profile]
+        self.window._fill_profiles()
+        future = Future()
+        with patch.object(self.window.pool, "submit", return_value=future):
+            self.window.toggle_connection()
+        self.assertEqual(self.window.path_rows["tcp"].note.text(), "Не измерялся")
+        self.assertEqual(self.window.path_rows["udp"].note.text(), "Не измерялся")
+        future.set_exception(VaultError("test vault unavailable"))
+        self.window.poll()
 
     async def test_log_selection_survives_updates_and_clears_when_filtered_out(self):
         first = dict(time="2026-11-10T10:12:03+00:00", level="INFO", event="connect_attempt", path="tcp")

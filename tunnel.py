@@ -19,7 +19,7 @@ import time
 from diagnostics import configure, event, tag
 from selection import Selector
 from transports import (ALPN, AUTH_TIMEOUT, SecurityError, open_channel, quic_config, serve_tcp, serve_udp,
-                        shutdown_channels, tls_client, tls_server)
+                        shutdown_channels, tls_client, tls_server, connection_stage, error_metadata)
 from http_carrier import accept_http
 from ech_gateway import DEFAULT_BINARY, EchGateway, address as format_address
 from srtl import (SRTL, COVER_SIZES, MAX_PADDING, TAIL_COOLDOWN, TAIL_MAX_BYTES,
@@ -905,49 +905,50 @@ async def connect(session, endpoint, key, context, hostname, *, kind="tcp", quic
           resumed=getattr(session, "established", False))
     reader, writer = await open_channel(kind, endpoint, context, hostname, quic, key=key)
     try:
-        session.next_generation += 1
-        generation = session.next_generation
-        hello = dict(type="hello", version=VERSION, key=key, generation=generation)
-        if getattr(session, "established", False):
-            hello.update(session=session.sid, secret=session.secret)
-        event("protocol_handshake_started", path=kind, session=tag(session.sid), stage="hello_ready",
-              generation=generation, resumed=getattr(session, "established", False))
-        await write_frame(writer, hello)
-        reply = await asyncio.wait_for(read_frame(reader), 5)
-        if reply["type"] == "rejected":
-            if reply.get("reason") == "stale_generation":
+        with connection_stage(kind, "hello_ready"):
+            session.next_generation += 1
+            generation = session.next_generation
+            hello = dict(type="hello", version=VERSION, key=key, generation=generation)
+            if getattr(session, "established", False):
+                hello.update(session=session.sid, secret=session.secret)
+            event("protocol_handshake_started", path=kind, session=tag(session.sid), stage="hello_ready",
+                  generation=generation, resumed=getattr(session, "established", False))
+            await write_frame(writer, hello)
+            reply = await asyncio.wait_for(read_frame(reader), 5)
+            if reply["type"] == "rejected":
+                if reply.get("reason") == "stale_generation":
+                    raise SupersededError("connection attempt superseded")
+                raise SecurityError("authentication or generation rejected")
+            if reply["type"] == "expired":
+                session.close("server no longer holds this session")
+                raise ProtocolError("session expired")
+            if (reply["type"] != "welcome" or reply.get("version") != VERSION
+                    or reply.get("generation") != generation
+                    or any(not isinstance(reply.get(k), str) or len(reply[k]) != n
+                           for k, n in (("session", 32), ("secret", 64), ("transport", 32)))):
+                raise ProtocolError("invalid welcome")
+            if getattr(session, "established", False) and (
+                    reply["session"] != session.sid or reply["secret"] != session.secret):
+                raise ProtocolError("server changed session identity")
+            await write_frame(writer, dict(type="ready", generation=generation,
+                                          transport=reply["transport"]))
+            ready = await asyncio.wait_for(read_frame(reader), 3)
+            if ready != dict(type="ready_ok", generation=generation):
+                raise SecurityError("channel confirmation rejected")
+            if generation != session.next_generation:
                 raise SupersededError("connection attempt superseded")
-            raise SecurityError("authentication or generation rejected")
-        if reply["type"] == "expired":
-            session.close("server no longer holds this session")
-            raise ProtocolError("session expired")
-        if (reply["type"] != "welcome" or reply.get("version") != VERSION
-                or reply.get("generation") != generation
-                or any(not isinstance(reply.get(k), str) or len(reply[k]) != n
-                       for k, n in (("session", 32), ("secret", 64), ("transport", 32)))):
-            raise ProtocolError("invalid welcome")
-        if getattr(session, "established", False) and (
-                reply["session"] != session.sid or reply["secret"] != session.secret):
-            raise ProtocolError("server changed session identity")
-        await write_frame(writer, dict(type="ready", generation=generation,
-                                      transport=reply["transport"]))
-        ready = await asyncio.wait_for(read_frame(reader), 3)
-        if ready != dict(type="ready_ok", generation=generation):
-            raise SecurityError("channel confirmation rejected")
-        if generation != session.next_generation:
-            raise SupersededError("connection attempt superseded")
-        session.sid, session.secret = reply["session"], reply["secret"]
-        session.established = True
-        session.generation = generation
-        session.attach(writer, reply["transport"])
-        ssl_object = writer.get_extra_info("ssl_object")
-        event("connect_success", session=tag(session.sid), path=kind,
-              carrier=("ech-" if getattr(writer, "ech", False) else "") +
-                      ("https-connect" if kind == "tcp" else "http3-connect"),
-              duration_ms=round((time.monotonic() - started) * 1000, 2),
-              tls="TLSv1.3", cipher=ssl_object.cipher()[0] if ssl_object else writer.protocol.cipher,
-              generation=generation)
-        return reader, writer
+            session.sid, session.secret = reply["session"], reply["secret"]
+            session.established = True
+            session.generation = generation
+            session.attach(writer, reply["transport"])
+            ssl_object = writer.get_extra_info("ssl_object")
+            event("connect_success", session=tag(session.sid), path=kind,
+                  carrier=("ech-" if getattr(writer, "ech", False) else "") +
+                          ("https-connect" if kind == "tcp" else "http3-connect"),
+                  duration_ms=round((time.monotonic() - started) * 1000, 2),
+                  tls="TLSv1.3", cipher=ssl_object.cipher()[0] if ssl_object else writer.protocol.cipher,
+                  generation=generation)
+            return reader, writer
     except BaseException:
         abort(writer)
         raise
@@ -1000,15 +1001,20 @@ class AdaptiveClient:
         self.stall_retry_at = 0
         self.elective_switch_after = 0
         self.quarantined = set()
+        self.failures = {}
         self.measure_changed = asyncio.Event()
         self.switch_lock = asyncio.Lock()
         self.preferred = "tcp" if "tcp" in endpoints else next(iter(endpoints))
 
-    def quarantine(self, kind):
+    def quarantine(self, kind, error=None):
         self.quarantined.add(kind)
         self.selector.stats[kind].update()
+        self.failures[kind] = dict(reason="security_verification_failed",
+            **error_metadata(error or SecurityError("verification failed"),
+                             "tls_handshake" if kind == "tcp" else "quic_handshake"))
         event("candidate_quarantined", logging.ERROR, path=kind,
-              reason="certificate_or_authentication_failed")
+              reason="certificate_or_authentication_failed",
+              **{k: v for k, v in self.failures[kind].items() if k != "reason"})
 
     def measure_active(self):
         if self.active not in self.selector.stats or not self.session.rtt_samples:
@@ -1036,23 +1042,27 @@ class AdaptiveClient:
             try:
                 samples = await probe(kind, self.endpoints[kind], self.key,
                                       self.context, self.hostname, self.quic)
-            except SecurityError:
+            except SecurityError as exc:
                 if kind != self.active:
-                    self.quarantine(kind)
+                    self.quarantine(kind, exc)
                     self.measure_changed.set()
                 return
             except (OSError, TimeoutError, asyncio.IncompleteReadError) as exc:
                 samples = None
-                failure = dict(error_type=type(exc).__name__, error_code=getattr(exc, "errno", None))
+                failure = error_metadata(exc, "alternative_channel")
             if kind not in self.quarantined and kind != self.active:
                 stat = self.selector.stats[kind]
                 stat.update(samples)
+                if samples:
+                    self.failures.pop(kind, None)
+                else:
+                    self.failures[kind] = dict(reason="timeout" if failure.get("error_type") == "TimeoutError" else "network_error", **failure)
                 event("path_probe", path=kind, reason="ok" if stat.available else "network_error",
                       rtt_ms=round(stat.rtt_ms, 2) if stat.available else None,
                       jitter_ms=round(stat.jitter_ms, 2), failure_rate=round(stat.failure_rate, 3),
                       failures=stat.failures, attempts=stat.attempts,
                       score_ms=round(stat.score(kind, time.monotonic()), 2) if stat.available else None,
-                      stage="alternative_channel", **failure)
+                      **{"stage": "alternative_channel", **failure})
                 self.measure_changed.set()
 
         await asyncio.gather(*(measure_path(kind) for kind in kinds))
@@ -1076,17 +1086,23 @@ class AdaptiveClient:
         try:
             reader, writer = await connect(self.session, self.endpoints[kind], self.key,
                                            self.context, self.hostname, kind=kind, quic=self.quic)
-        except SecurityError:
-            self.quarantine(kind)
+        except SecurityError as exc:
+            self.quarantine(kind, exc)
             return False
+        except ProtocolError as exc:
+            self.failures[kind] = dict(reason="protocol_error", **error_metadata(exc, "hello_ready"))
+            raise
         except SupersededError:
             self.retry_at = time.monotonic() + 0.25
             event("connect_superseded", path=kind, reason="newer_attempt")
             return False
         except (OSError, ConnectionError, TimeoutError, asyncio.IncompleteReadError) as exc:
             self.selector.stats[kind].update()
+            self.failures[kind] = dict(reason="timeout" if isinstance(exc, TimeoutError) else
+                "connection_refused" if isinstance(exc, ConnectionRefusedError) else "network_error",
+                **error_metadata(exc, "hello_ready"))
             event("connect_failed", logging.WARNING, path=kind, reason="network_error",
-                  error_type=type(exc).__name__, error_code=getattr(exc, "errno", None))
+                  **error_metadata(exc, "hello_ready"))
             self.retry_at = time.monotonic() + 0.25
             return False
         # Only after the new authenticated channel is accepted do we stop the old
@@ -1095,6 +1111,7 @@ class AdaptiveClient:
         # Publish ownership before yielding to clean up the old reader. DATA on
         # the committed channel must never race stale controller state.
         self.active = kind
+        self.failures.pop(kind, None)
         self.preferred = kind
         self.runner = asyncio.create_task(self.session.run_transport(reader, writer))
         self.selector.committed()

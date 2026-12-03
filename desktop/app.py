@@ -43,13 +43,27 @@ EVENT_NAMES = {
     "address_connected": "Адрес отвечает по протоколу", "secure_connection": "Защищённое соединение",
     "connect_success": "Сессия установлена", "stream_opened": "TCP-поток открыт",
     "stream_reset": "TCP-поток сброшен", "stream_closed": "TCP-поток закрыт",
+    "connection_stage_started": "Начало этапа подключения",
+    "connection_stage_complete": "Этап подключения завершён",
+    "connection_stage_failed": "Ошибка этапа подключения",
 }
+STAGES = {
+    "ca_load": "Загрузка CA", "local_bind": "Локальный порт",
+    "tcp_connect": "TCP-подключение", "tls_handshake": "TLS",
+    "address_resolve": "Адрес UDP", "quic_handshake": "QUIC",
+    "https_connect": "HTTPS CONNECT", "http3_connect": "HTTP/3 CONNECT",
+    "hello_ready": "Сессия протокола", "alternative_channel": "Резервный путь",
+}
+PATH_ERRORS = {"timeout": "тайм-аут", "connection_refused": "соединение отклонено",
+               "network_error": "ошибка сети", "protocol_error": "ошибка протокола"}
 ERRORS = {
     "security_verification_failed": "Не прошла проверка сертификата или ключа. Проверьте профиль и журнал",
     "session_expired": "Сессия завершилась. Подключитесь заново, чтобы открыть новый канал",
     "connection_timeout": "Не удалось установить защищённый канал за отведённое время. Проверьте адрес, порт и журнал",
     "port_unavailable": "Локальный порт занят или недоступен. Выберите другой порт",
     "connection_setup_failed": "Не удалось открыть канал. Проверьте сертификат, настройки и журнал",
+    "certificate_configuration_failed": "Не удалось загрузить сертификат CA. Импортируйте конфигурацию заново",
+    "protocol_error": "Ошибка обмена протоколом. Проверьте совместимость версий клиента и сервера; подробности в журнале",
     "internal_error": "Клиент остановил канал из-за внутренней ошибки. Сохраните журнал",
 }
 
@@ -166,7 +180,7 @@ class PathRow(QWidget):
         layout.addWidget(self.note)
         self.show_state({}, False)
 
-    def show_state(self, state, active):
+    def show_state(self, state, active, stopped=False):
         color = ACCENT if active else "#e58c88" if state.get("quarantined") else "#44494f"
         self.line.setStyleSheet(f"background: {color}")
         self.name.setStyleSheet(f"color: {color if active else '#b1b7bd'}; background: transparent")
@@ -175,13 +189,16 @@ class PathRow(QWidget):
             text = "Проверка отклонена"
         elif active:
             text = "Активен · " + (f"{rtt:.1f} мс" if rtt is not None else "измеряем задержку")
+        elif state.get("reason") in PATH_ERRORS:
+            text = STAGES.get(state.get("stage"), "Канал") + " · " + PATH_ERRORS[state["reason"]]
         elif state.get("available"):
-            text = "Доступен" + (f" · {rtt:.1f} мс" if rtt is not None else "")
+            text = ("Был доступен" if stopped else "Доступен") + (f" · {rtt:.1f} мс" if rtt is not None else "")
         elif state.get("disabled"):
             text = "Выключен в настройках"
         else:
             text = "Нет ответа" if state.get("measured") else "Не измерялся"
         self.note.setText(text)
+        self.setToolTip(" · ".join(str(state[k]) for k in ("stage", "error_type", "error_code") if state.get(k) is not None))
         self.setAccessibleName(f"{self.kind.upper()}: {text}")
 
 
@@ -597,6 +614,7 @@ class Window(QMainWindow):
         if not profile or self.pending:
             return
         self.failed = False
+        self.show_snapshot(dict(status="connecting"))
         def load():
             key = self.session_keys.get(profile.id) or self.vault.load(profile.id)
             return profile, key, self.store.ca_path(profile)
@@ -657,16 +675,22 @@ class Window(QMainWindow):
                 self.failed = True
                 self.status.setText("Соединение остановлено")
                 self.status.setStyleSheet("color: #e58c88; background: transparent")
-                self.description.setText("Канал закрыт")
+                self.description.setText(STAGES.get(data.get("stage"), "Канал закрыт"))
                 self.message.setText(ERRORS.get(data["reason"], ERRORS["internal_error"]))
+                if "paths" in data:
+                    self.current_snapshot["paths"] = data["paths"]
+                for path, row in self.path_rows.items():
+                    enabled = self.profile is None or self.profile.transport in ("auto", path)
+                    row.show_state(self.current_snapshot.get("paths", {}).get(path, {"disabled": not enabled}), False, stopped=True)
             elif kind == "stopped":
                 self.engine.stopping = False
                 if not self.failed:
                     self.status.setText("Отключено")
                     self.status.setStyleSheet("color: #e9eeec; background: transparent")
                     self.description.setText("Можно подключиться снова")
-                for row in self.path_rows.values():
-                    row.show_state({}, False)
+                if not self.failed:
+                    for row in self.path_rows.values():
+                        row.show_state({}, False)
                 self.figures["rtt"].setText("—")
                 self.rates.setText("Приём 0 Б/с    Передача 0 Б/с")
                 self.update_controls()
@@ -689,7 +713,8 @@ class Window(QMainWindow):
         else:
             self.description.setText("Сохраняем сессию и ищем рабочий путь" if state == "reconnecting" else "Устанавливаем защищённый канал и проверяем сервер")
         for kind, row in self.path_rows.items():
-            stat = data.get("paths", {}).get(kind, {"disabled": True})
+            enabled = self.profile is None or self.profile.transport in ("auto", kind)
+            stat = data.get("paths", {}).get(kind, {"disabled": not enabled})
             row.show_state(stat, data.get("path") == kind)
         for key in ("rx", "tx"):
             self.figures[key].setText(human_bytes(data.get(key + "_bytes", 0)))
