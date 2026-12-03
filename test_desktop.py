@@ -137,9 +137,12 @@ class ClientProfileTests(unittest.TestCase):
         messages = []
         handler = Events(lambda kind, data: messages.append((kind, data)))
         record = logging.LogRecord("tunnel", logging.INFO, "", 1, "secret log text", (), None)
-        record.metadata = dict(event="path_probe", rtt_ms=1.2, key="secret", payload="private bytes")
+        record.metadata = dict(event="ack_stall", candidate="udp", ack_wait_ms=8123.5,
+                               rtt_ms=1.2, key="secret", payload="private bytes")
         handler.emit(record)
         self.assertEqual(messages[0][1]["rtt_ms"], 1.2)
+        self.assertEqual(messages[0][1]["candidate"], "udp")
+        self.assertEqual(messages[0][1]["ack_wait_ms"], 8123.5)
         self.assertNotIn("secret", json.dumps(messages))
         self.assertNotIn("private bytes", json.dumps(messages))
         del record.metadata

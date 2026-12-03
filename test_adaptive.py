@@ -53,13 +53,16 @@ class PolicyTests(unittest.TestCase):
         logger.addHandler(handler)
         try:
             event("test", key="private-key-value", secret="resume-secret-value",
-                  data="private-payload-value", reason="network_error", rtt_ms=10)
+                  data="private-payload-value", reason="network_error", rtt_ms=10,
+                  candidate="udp", ack_wait_ms=8123.5)
         finally:
             logger.removeHandler(handler)
             logger.setLevel(before)
         record = json.loads(output.getvalue())
         self.assertEqual(record["reason"], "network_error")
         self.assertEqual(record["rtt_ms"], 10)
+        self.assertEqual(record["candidate"], "udp")
+        self.assertEqual(record["ack_wait_ms"], 8123.5)
         for value in ("private-key-value", "resume-secret-value", "private-payload-value"):
             self.assertNotIn(value, output.getvalue())
 
