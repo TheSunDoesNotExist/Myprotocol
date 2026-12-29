@@ -10,6 +10,7 @@ import time
 
 from diagnostics import FIELDS, JsonFormatter, LOG, configure, event
 from desktop.profiles import valid_key
+from desktop.health import verify
 from transports import (SecurityError, connection_stage, error_metadata, quic_config,
                         shutdown_channels, tls_client)
 from tunnel import AdaptiveClient, CHUNK, Session
@@ -41,6 +42,7 @@ def setup_logging(directory, publish):
 
 class Engine:
     def __init__(self):
+        self.results = {}
         self.events = queue.Queue(512)
         self.thread = None
         self.loop = None
@@ -48,6 +50,7 @@ class Engine:
         self.session = None
         self.srtl = False
         self.stopping = False
+        self.recovering = False
 
     @property
     def running(self):
@@ -67,13 +70,17 @@ class Engine:
             except queue.Full:
                 pass  # Another producer won the slot; the queue stays bounded.
 
-    def start(self, profile, key, ca):
+    def start(self, profile, key, ca, backup=None):
         if self.running:
             raise RuntimeError("Сначала отключите текущий канал")
         valid_key(key)
+        if backup:
+            valid_key(backup[1])
+            if profile.routing != "tun" or backup[0].routing != "tun" or profile.server == backup[0].server:
+                raise ValueError("Для резерва выберите другой VPN-сервер")
         self.stopping, self.srtl = False, profile.srtl
         self.publish("state", {"status": "connecting"})
-        self.thread = threading.Thread(target=self._run, args=(profile, key, ca), name="myownvpn-network", daemon=False)
+        self.thread = threading.Thread(target=self._run, args=(profile, key, ca, backup), name="myownvpn-network", daemon=False)
         self.thread.start()
 
     def stop(self):
@@ -96,9 +103,9 @@ class Engine:
         if self.session and not self.session.closed:
             self.session.set_srtl(self.srtl)
 
-    def _run(self, profile, key, ca):
+    def _run(self, profile, key, ca, backup=None):
         try:
-            asyncio.run(self.serve(profile, key, ca))
+            asyncio.run(self.run_profiles((profile, key, ca), backup))
         except SecurityError as error:
             details = dict(reason="security_verification_failed", **error_metadata(error))
             event("client_error", logging.ERROR, **details)
@@ -108,6 +115,8 @@ class Engine:
             reason = ("certificate_configuration_failed" if stage == "ca_load" else
                       "port_unavailable" if stage == "local_bind" and isinstance(error, OSError)
                       and error.errno in (13, 48, 98, 10013, 10048) else "connection_setup_failed")
+            if getattr(error, "reason", None):
+                reason = error.reason
             details = dict(reason=reason, **error_metadata(error))
             event("client_error", logging.ERROR, **details)
             self.publish("error", details)
@@ -119,7 +128,52 @@ class Engine:
             self.loop = self.stop_event = self.session = None
             self.publish("stopped", {})
 
-    async def serve(self, profile, key, ca):
+    def recover_network(self, directory):
+        if self.running:
+            return
+        self.recovering = True
+        self.thread = threading.Thread(target=self._recover, args=(directory,), name="myownvpn-recovery", daemon=False)
+        self.thread.start()
+
+    def _recover(self, directory):
+        async def work():
+            from desktop.windows_tun import WindowsTun
+            bridge = WindowsTun(directory, self.publish)
+            try:
+                await bridge.restore()
+            finally:
+                await bridge.close()
+        try:
+            asyncio.run(work())
+        except Exception as error:
+            self.publish("error", dict(reason=getattr(error, "reason", "network_restore_failed"), **error_metadata(error)))
+        finally:
+            self.recovering = False
+            self.publish("stopped", {})
+
+    async def run_profiles(self, primary, backup):
+        choices = [primary]
+        if backup:
+            choices.append(backup)
+            # Only compare measurements from authenticated working tunnels.
+            now = time.monotonic()
+            def score(choice):
+                when, latency = self.results.get(choice[0].id, (0, None))
+                if latency is None or now - when > 900:
+                    return 1000
+                return latency
+            choices.sort(key=score)
+        for index, choice in enumerate(choices):
+            if self.stopping:
+                return
+            self.publish("state", dict(status="connecting", endpoint=choice[0].address, profile_id=choice[0].id))
+            reason = await self.serve(*choice, fallback=index + 1 < len(choices))
+            if not reason or self.stopping:
+                return
+            self.results[choice[0].id] = (time.monotonic(), float("inf"))
+            event("vpn_failover", reason=reason, previous=choice[0].address, endpoint=choices[index+1][0].address)
+
+    async def serve(self, profile, key, ca, fallback=False):
         from cryptography import x509
         from cryptography.hazmat.primitives import hashes, serialization
         import hmac
@@ -139,10 +193,14 @@ class Engine:
         if self.stopping:
             self.stop_event.set()
         endpoints = {kind: (profile.server, profile.port) for kind in ("tcp", "udp") if profile.transport in ("auto", kind)}
-        session = self.session = Session(srtl=self.srtl)
-        controller = AdaptiveClient(session, endpoints, key, context, profile.server, quic, interval=5)
+        bridge = None
+        if profile.routing == "tun":
+            from desktop.windows_tun import WindowsTun
+            bridge = WindowsTun(pathlib.Path(ca).parent, self.publish)
+        session = controller = None
         local = None
-        runner = waiter = None
+        runner = waiter = probe = None
+        health, checked_transport, due, failures = "checking", None, 0, 0
         started = time.monotonic()
         previous_time, previous_rx, previous_tx = started, 0, 0
 
@@ -158,20 +216,52 @@ class Engine:
             return paths
 
         try:
-            with connection_stage(None, "local_bind"):
-                local = await asyncio.start_server(session.accept_local, "127.0.0.1", profile.local_port, limit=CHUNK)
+            if bridge:
+                await bridge.prepare(profile)
+            session = self.session = Session(srtl=self.srtl, packet_endpoint=bridge.endpoint if bridge else None)
+            controller = AdaptiveClient(session, endpoints, key, context, profile.server, quic, interval=5)
+            if not bridge:
+                with connection_stage(None, "local_bind"):
+                    local = await asyncio.start_server(session.accept_local, "127.0.0.1", profile.local_port, limit=CHUNK)
             runner = asyncio.create_task(controller.run())
             waiter = asyncio.create_task(self.stop_event.wait())
-            event("client_started", endpoint=profile.address, local_endpoint=f"127.0.0.1:{profile.local_port}", mode=profile.transport)
+            event("client_started", endpoint=profile.address, local_endpoint=f"127.0.0.1:{profile.local_port}" if not bridge else None, mode=profile.routing)
             while not self.stop_event.is_set() and not session.closed and not runner.done():
                 now = time.monotonic()
                 alive = session.writer is not None and controller.runner is not None and not controller.runner.done()
+                if alive and bridge and not bridge.active:
+                    await bridge.activate(session.vpn)
+                    if session.closed or session.writer is None:
+                        alive = False
+                if bridge:
+                    current = session.transport_id if alive else None
+                    if current != checked_transport:
+                        if probe:
+                            probe.cancel()
+                            await asyncio.gather(probe, return_exceptions=True)
+                        probe, health, checked_transport, due, failures = None, "checking", current, 0, 0
+                    if alive and probe and probe.done():
+                        health, duration = probe.result()
+                        probe = None
+                        failures = 0 if health == "online" else failures + 1
+                        due = now + (60 if not failures else 10)
+                        event("vpn_internet", endpoint=profile.address, path=controller.active,
+                              reason=health, duration_ms=duration, failures=failures)
+                        if not failures:
+                            stat = controller.selector.stats.get(controller.active)
+                            self.results[profile.id] = (now, stat.rtt_ms if stat and stat.available else duration)
+                        elif failures >= 3 and fallback and not controller.quarantined:
+                            return "internet_unconfirmed"
+                    if alive and not probe and now >= due:
+                        probe = asyncio.create_task(verify(session))
                 elapsed = max(.001, now - previous_time)
-                self.publish("state", dict(status="connected" if alive else "reconnecting" if session.connected_once else "connecting",
+                self.publish("state", dict(endpoint=profile.address, profile_id=profile.id, health=health,
+                    status="connected" if alive and (not bridge or health == "online") else "checking" if alive else "reconnecting" if session.connected_once else "connecting",
                     path=controller.active if alive else None, tx_bytes=session.tx_bytes, rx_bytes=session.rx_bytes,
                     tx_rate=max(0, session.tx_bytes - previous_tx) / elapsed,
                     rx_rate=max(0, session.rx_bytes - previous_rx) / elapsed,
                     uptime=int(now - started), paths=path_states(now), srtl=session.srtl.enabled,
+                    routing=profile.routing, vpn=session.vpn if bridge and bridge.active else None,
                     streams=sum(not stream.reset and not (stream.local_fin and stream.remote_fin) for stream in session.streams.values())))
                 previous_time, previous_rx, previous_tx = now, session.rx_bytes, session.tx_bytes
                 done, _ = await asyncio.wait((runner, waiter), timeout=1, return_when=asyncio.FIRST_COMPLETED)
@@ -180,19 +270,32 @@ class Engine:
             if runner.done():
                 await runner
             if not self.stop_event.is_set():
-                reason = ("security_verification_failed" if session.reason in ("no_authenticated_path", "security_verification_failed") else
+                reason = (session.reason if session.reason in ("server_vpn_unavailable", "vpn_packet_error", "vpn_device_closed", "vpn_peer_closed") else
+                          "security_verification_failed" if session.reason in ("no_authenticated_path", "security_verification_failed") else
                           "connection_timeout" if session.reason == "connection deadline expired" else
                           "session_expired" if session.reason in ("resume deadline expired", "server no longer holds this session") else
                           "protocol_error")
+                if fallback and not controller.quarantined and reason in ("connection_timeout", "session_expired"):
+                    return reason
                 self.publish("error", dict(reason=reason, paths=path_states(time.monotonic())))
         finally:
             if local:
                 local.close()
                 await local.wait_closed()
-            for task in (runner, waiter):
+            for task in (runner, waiter, probe):
                 if task:
                     task.cancel()
-            session.close("client_stopped")
-            await asyncio.gather(*[task for task in (runner, waiter) if task], return_exceptions=True)
-            await session.wait_closed()
+            if session:
+                session.close("client_stopped")
+            await asyncio.gather(*[task for task in (runner, waiter, probe) if task], return_exceptions=True)
+            if session:
+                await session.wait_closed()
             await shutdown_channels()
+            if bridge:
+                try:
+                    if self.stop_event.is_set() and bridge.reader is not None:
+                        await bridge.restore()
+                    else:
+                        bridge.notice("locked" if bridge.prepared else "unknown")
+                finally:
+                    await bridge.close()

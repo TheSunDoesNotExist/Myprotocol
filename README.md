@@ -5,8 +5,10 @@
 а Session Manager повторяет неподтверждённые события без повторной записи байтов.
 Обрыв пути означает паузу передачи, а не немедленное закрытие приложения.
 
-Это TCP port forwarder для одного заданного сервером `--target`. Здесь нет
-TUN-интерфейса, SOCKS, маршрутизации всей ОС и переноса исходящих сокетов между VPS.
+В ветке 0.4.0 добавлен экспериментальный TUN для Windows и сервера Debian.
+Включите его на сервере в пункте 10. У Windows появится отдельный запрос UAC.
+В режиме TCP и на Fedora перенаправляется только один сервис `--target`.
+Переноса соединений между VPS и SOCKS нет.
 Текущий формат — v5: клиент и сервер нужно обновлять вместе, v1–v4 несовместимы,
 в том числе при выключенном SRTL.
 Оба канала шифруются TLS 1.3; собственный ALPN заменён на `http/1.1` и `h3`.
@@ -19,7 +21,7 @@ SRTL (Slightly Random Traffic Length) по умолчанию выключен. 
 ## Сервер на Debian 12 и 13
 
 Для VPS есть отдельный терминальный установщик: [инструкция](server/README.md).
-Готовый архив и SHA-256: [GitHub Release для Debian 12 и 13](https://github.com/TheSunDoesNotExist/Myprotocol/releases/tag/clients-v0.3.0).
+Готовый архив и SHA-256: [GitHub Release для Debian 12 и 13](https://github.com/TheSunDoesNotExist/Myprotocol/releases/tag/server-v0.4.0).
 Он готовит venv на штатном Python 3.11/3.13, IP-сертификат, отдельного пользователя и службу systemd.
 Ключи передаются службе через systemd credentials, SRTL переключается без рестарта.
 В меню пункт 9 проверяет и устанавливает новые серверные выпуски с GitHub;
@@ -40,9 +42,12 @@ sudo bash install.sh
 
 Есть нативное приложение со вставкой конфигурации, импортом клиентского пакета, автоматическим выбором
 TCP/UDP, переключением SRTL, показателями канала и журналом событий.
-[Инструкция клиента](desktop/README.md) · [Сборки](https://github.com/TheSunDoesNotExist/Myprotocol/releases/tag/clients-v0.3.3).
+[Инструкция клиента](desktop/README.md) · [Сборки](https://github.com/TheSunDoesNotExist/Myprotocol/releases/tag/server-v0.4.0).
 
-Windows x86_64: распакуйте ZIP целиком и запустите `Myownvpn.exe`.
+[Windows 11 x64 · EXE](https://github.com/TheSunDoesNotExist/Myprotocol/releases/download/server-v0.4.0/Myownvpn-Windows-x86_64-v0.4.0.exe) ·
+[Fedora 44 x64 · RPM](https://github.com/TheSunDoesNotExist/Myprotocol/releases/download/server-v0.4.0/myownvpn-client-0.4.0-1.fc44.x86_64.rpm)
+
+В Windows запустите отдельный EXE или распакуйте ZIP целиком и запустите `Myownvpn.exe`.
 Fedora 44 x86_64: установите RPM через `sudo dnf install ./myownvpn-client-*.rpm`.
 Python включён в нативные пакеты. Ключ хранится через Windows DPAPI или Secret
 Service Fedora; приложение работает от обычного пользователя.

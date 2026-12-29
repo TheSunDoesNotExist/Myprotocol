@@ -71,13 +71,21 @@ class ClientRegistryTests(unittest.TestCase):
             with patch.object(admin, "ETC", root), patch.object(admin, "load", return_value=cfg), patch.object(admin, "wait_clients") as applied, patch.object(clients, "locked", side_effect=lambda _: contextlib.nullcontext()):
                 old = admin.ensure_clients()["clients"][0]
                 self.assertNotEqual((root / "credentials/health-key").read_text().strip(), "a" * 64)
-                first, second = admin.create_client("ПК"), admin.create_client("Ноутбук")
+                (first, issued), (second, _) = admin.create_client("ПК"), admin.create_client("Ноутбук")
                 self.assertNotEqual(first["key_hash"], second["key_hash"])
                 output = io.StringIO()
                 with contextlib.redirect_stdout(output):
-                    admin.show_client(first["id"])
+                    admin.display_client(first, issued)
                 token = next(line for line in output.getvalue().splitlines() if line.startswith("myownvpn://"))
                 key = decode(token)["key"]
+                self.assertEqual(key, issued)
+                self.assertFalse((root / "credentials/clients" / first["id"]).exists())
+                with self.assertRaisesRegex(ValueError, "один раз"):
+                    admin.show_client(first["id"])
+                rotated, new_key = admin.create_client(None, rotate=first["id"])
+                self.assertEqual(rotated["id"], first["id"])
+                self.assertNotEqual(key, new_key)
+                self.assertNotIn(first["key_hash"], (root / "clients.json").read_text())
                 self.assertNotEqual(key, "a" * 64)
                 self.assertNotIn(key, (root / "clients.json").read_text())
                 with contextlib.redirect_stdout(io.StringIO()):
@@ -87,7 +95,7 @@ class ClientRegistryTests(unittest.TestCase):
                 self.assertFalse((root / "credentials/clients" / first["id"]).exists())
                 with self.assertRaises(ValueError):
                     admin.show_client(first["id"])
-                self.assertEqual(applied.call_count, 3)
+                self.assertEqual(applied.call_count, 4)
                 (root / "clients.json").unlink()
                 with self.assertRaisesRegex(ValueError, "отсутствует"):
                     admin.ensure_clients()

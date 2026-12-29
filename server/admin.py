@@ -280,11 +280,9 @@ def credentials(release, cfg, args):
             (staged / "credentials").mkdir(mode=0o700)
             for name in ("server-cert.pem", "server-key.pem"):
                 atomic_write(staged / "credentials" / name, (temp / name).read_bytes())
-            atomic_write(staged / "credentials/access-key", key + "\n")
             atomic_write(staged / "credentials/health-key", secrets.token_hex(32) + "\n")
             first = clients.record("Первый клиент", key)
-            atomic_write(staged / "clients.json", json.dumps(dict(clients.empty(), clients=[first])) + "\n")
-            atomic_write(staged / "credentials/clients" / first["id"], key + "\n")
+            atomic_write(staged / "clients.json", json.dumps(dict(clients.empty(), clients=[first] if args.key_file else [])) + "\n")
             atomic_write(staged / "credentials/clients-enabled", "1\n")
             atomic_write(staged / "ca-cert.pem", (temp / "ca-cert.pem").read_bytes(), 0o644)
             atomic_write(staged / "identity-info.json", json.dumps(info, indent=2) + "\n", 0o644)
@@ -329,7 +327,10 @@ def activate(release, cfg, no_start=False):
     was_active = run(("systemctl", "is-active", "myownvpn.service"), capture=True, check=False).returncode == 0
     link = BASE / (".current-" + secrets.token_hex(4))
     try:
-        atomic_write(UNIT, unit_text(cfg), 0o644)
+        from server import vpn
+        vpn_path = ETC / "vpn.json"
+        enabled_vpn = vpn_path.exists() and vpn.load(vpn_path)["enabled"]
+        atomic_write(UNIT, unit_text(cfg, vpn=enabled_vpn), 0o644)
         link.symlink_to(release, target_is_directory=True)
         os.replace(link, BASE / "current")
         atomic_write(COMMAND, '#!/bin/sh\n' + MARKER + '\nexec /usr/bin/python3 -I /opt/myownvpn/current/server/admin.py "$@"\n', 0o755)
@@ -494,6 +495,8 @@ def ensure_clients():
 
 def client_key(item):
     path = ETC / "credentials/clients" / item["id"]
+    if not path.exists():
+        raise ValueError("Ключ выдаётся один раз. Для новой ссылки выберите «Перевыпустить ключ»")
     key = private_file(path).decode("ascii").strip()
     if clients.digest(key) != item["key_hash"]:
         raise ValueError("Ключ клиента не соответствует реестру. Создайте нового клиента")
@@ -526,46 +529,57 @@ def wait_clients(revision):
     raise RuntimeError("Реестр сохранён. Служба остановлена: применение доступа не подтверждено. Обновите сервер и запустите службу")
 
 
-def create_client(name):
+def discard_legacy(identity, digest):
+    (ETC / "credentials/clients" / identity).unlink(missing_ok=True)
+    shared = ETC / "credentials/access-key"
+    if shared.exists() and clients.digest(shared.read_text().strip()) == digest:
+        shared.unlink()
+
+
+def create_client(name, *, rotate=None):
     with clients.locked(ETC):
         data = clients.load(ETC / "clients.json")
-        if len(data["clients"]) >= clients.MAX_CLIENTS:
-            raise ValueError("Достигнут предел: 256 клиентов")
         key = secrets.token_hex(32)
-        item = clients.record(name, key)
-        secret = ETC / "credentials/clients" / item["id"]
-        atomic_write(secret, key + "\n")
-        data["clients"].append(item)
+        if rotate is None:
+            if len(data["clients"]) >= clients.MAX_CLIENTS:
+                raise ValueError("Достигнут предел: 256 клиентов")
+            item = clients.record(name, key)
+            data["clients"].append(item)
+        else:
+            item = find_client(data, rotate)
+            previous = item["key_hash"]
+            item["key_hash"] = clients.digest(key)
         data["revision"] = secrets.token_hex(16)
-        try:
-            save_clients(data)
-        except BaseException:
-            secret.unlink(missing_ok=True)
-            raise
+        save_clients(data)
         wait_clients(data["revision"])
-    return item
+        if rotate is not None:
+            discard_legacy(rotate, previous)
+    return item, key
 
 
 def show_client(identity):
-    data = clients.load(ETC / "clients.json")
-    item = find_client(data, identity)
+    item = find_client(clients.load(ETC / "clients.json"), identity)
+    display_client(item, client_key(item))
+
+
+def display_client(item, key):
     cfg = load()
     print("\n  " + item["name"] + " · " + item["id"])
     print("  Скопируйте строку целиком → клиент → Вставить конфигурацию.")
-    print("  Секретный ключ внутри. Передавайте только приватно.\n")
-    print(encode(address(cfg["public_ips"][0], cfg["port"]), (ETC / "ca-cert.pem").read_bytes(), client_key(item), item["name"]))
+    print("  Сохраните ссылку сейчас. Новый ключ показывается только один раз.\n")
+    print(encode(address(cfg["public_ips"][0], cfg["port"]), (ETC / "ca-cert.pem").read_bytes(), key, item["name"]))
     print()
 
 
 def delete_client(identity):
     with clients.locked(ETC):
         data = clients.load(ETC / "clients.json")
-        find_client(data, identity)
+        removed = find_client(data, identity)
         data["clients"] = [c for c in data["clients"] if c["id"] != identity]
         data["revision"] = secrets.token_hex(16)
         save_clients(data)  # Revoke first; never roll access back on an acknowledgement error.
-        (ETC / "credentials/clients" / identity).unlink(missing_ok=True)
         wait_clients(data["revision"])
+        discard_legacy(identity, removed["key_hash"])
     print("\n  Клиент удалён. Его соединения закрыты, конфигурация больше не работает.\n")
 
 
@@ -592,21 +606,26 @@ def list_clients():
 def clients_menu():
     while True:
         data = list_clients()
-        print("\n  1  Создать клиента\n  2  Показать конфигурацию\n  3  Удалить клиента\n  0  Назад\n")
+        print("\n  1  Создать клиента\n  2  Показать старую конфигурацию (до обновления)\n  3  Удалить клиента\n  4  Перевыпустить ключ\n  0  Назад\n")
         action = ask("Выберите действие", "0")
         if action == "0":
             return
         if action == "1":
-            item = create_client(ask("Имя клиента", "Мой компьютер"))
-            show_client(item["id"])
-        elif action in ("2", "3"):
+            display_client(*create_client(ask("Имя клиента", "Мой компьютер")))
+        elif action in ("2", "3", "4"):
             number = ask("Номер клиента")
             if not number or not number.isdecimal() or not 1 <= int(number) <= len(data["clients"]):
                 print("  Выберите номер клиента из списка.")
                 continue
             item = data["clients"][int(number) - 1]
             if action == "2":
-                show_client(item["id"])
+                try:
+                    show_client(item["id"])
+                except ValueError as error:
+                    print(error)
+            elif action == "4":
+                if yes("Старый ключ сразу перестанет работать. Перевыпустить?"):
+                    display_client(*create_client(None, rotate=item["id"]))
             elif yes(f"Удалить «{item['name']}» и немедленно отключить его?"):
                 delete_client(item["id"])
         input("\n  Enter — продолжить…")
@@ -617,6 +636,7 @@ def export_client(output=None, identity=None):
     output = pathlib.Path(output or ("/root/myownvpn-client-" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + ".tar.gz"))
     with clients.locked(ETC):
         data = clients.load(ETC / "clients.json")
+    issued = None
     if identity:
         item = find_client(data, identity)
     elif len(data["clients"]) == 1:
@@ -624,8 +644,8 @@ def export_client(output=None, identity=None):
     elif data["clients"]:
         raise ValueError("Выберите клиента: myownvpn export --client ID --output ФАЙЛ")
     else:
-        item = create_client("Мой компьютер")
-    files = {"ca-cert.pem": (ETC / "ca-cert.pem").read_bytes(), "access-key": client_key(item).encode()}
+        item, issued = create_client("Мой компьютер")
+    files = {"ca-cert.pem": (ETC / "ca-cert.pem").read_bytes(), "access-key": (issued or client_key(item)).encode()}
     peer = address(cfg["public_ips"][0], cfg["port"])
     files["client.json"] = (json.dumps(dict(server=peer, protocol=PROTOCOL, ca="ca-cert.pem", srtl_client=False,
                                                  srtl_server=cfg["srtl"]), indent=2) + "\n").encode()
@@ -665,6 +685,12 @@ def uninstall():
     if UNIT.exists() and MARKER not in UNIT.read_text():
         raise ValueError("Файл службы не принадлежит этому установщику.")
     run(("systemctl", "disable", "--now", "myownvpn.service"), check=False)
+    net_unit = UNIT.with_name("myownvpn-network.service")
+    if net_unit.exists():
+        if MARKER not in net_unit.read_text():
+            raise ValueError("Файл сетевой службы не принадлежит установщику")
+        run(("systemctl", "stop", "myownvpn-network.service"))
+        net_unit.unlink()
     UNIT.unlink(missing_ok=True)
     if COMMAND.exists() and MARKER in COMMAND.read_text():
         COMMAND.unlink()
@@ -706,6 +732,55 @@ def online_update(args, *, check_only=False):
     return True
 
 
+def change_vpn(enabled):
+    import pwd
+    from server import vpn, network
+    cfg = load()
+    path = ETC / "vpn.json"
+    net_unit = UNIT.with_name("myownvpn-network.service")
+    for managed in (path, net_unit, UNIT):
+        if managed.is_symlink() or (managed.exists() and (managed.stat().st_uid != 0 or managed.stat().st_mode & 0o022)):
+            raise ValueError("Небезопасный путь конфигурации службы VPN")
+    if not UNIT.exists() or MARKER not in UNIT.read_text():
+        raise ValueError("Сначала установите сервер через установщик Myownvpn")
+    if net_unit.exists() and MARKER not in net_unit.read_text():
+        raise ValueError("Служба сети принадлежит другой программе")
+    previous = {p: p.read_bytes() if p.exists() else None for p in (path, UNIT, net_unit)}
+    was_active = run(("systemctl", "is-active", "myownvpn.service"), capture=True, check=False).returncode == 0
+    config = vpn.load(path) if path.exists() else dict(vpn.DEFAULT)
+    config["enabled"] = enabled
+    if enabled:
+        run(("apt-get", "install", "--no-install-recommends", "-y", "iproute2", "nftables"),
+            progress="Установка штатных средств TUN и маршрутизации", activity="apt")
+    try:
+        run(("systemctl", "stop", "myownvpn.service"), progress="Остановка сервера для смены режима")
+        if net_unit.exists():
+            run(("systemctl", "stop", "myownvpn-network.service"), progress="Освобождение прежнего TUN")
+        atomic_write(path, json.dumps(config, indent=2) + "\n", 0o640, group=pwd.getpwnam("myownvpn").pw_gid)
+        atomic_write(net_unit, network.unit_text(), 0o644)
+        atomic_write(UNIT, unit_text(cfg, vpn=enabled), 0o644)
+        run(("systemctl", "daemon-reload"), progress="Обновление режима службы")
+        if enabled:
+            run(("systemctl", "start", "myownvpn-network.service"), progress="Подготовка TUN, NAT и маршрутизации")
+        run(("systemctl", "start", "myownvpn.service"), progress="Запуск сервера")
+        health_check()
+    except BaseException:
+        run(("systemctl", "stop", "myownvpn.service"), check=False)
+        run(("systemctl", "stop", "myownvpn-network.service"), check=False)
+        for item, content in previous.items():
+            if content is None:
+                item.unlink(missing_ok=True)
+            else:
+                atomic_write(item, content, 0o640 if item == path else 0o644,
+                             group=pwd.getpwnam("myownvpn").pw_gid if item == path else None)
+        run(("systemctl", "daemon-reload"), check=False)
+        if was_active:
+            run(("systemctl", "start", "myownvpn.service"), check=False)
+        raise
+    print(paint("  Полный VPN включён. Подключите Windows-клиент в режиме TUN." if enabled else
+                "  Полный VPN выключен. Доступно перенаправление TCP.", "32"))
+
+
 def menu(args):
     while True:
         banner()
@@ -713,7 +788,7 @@ def menu(args):
         row("Установка", "есть" if installed else "не выполнена")
         print("\n  1  Установить сервер\n  2  Состояние и проверка\n  3  Журнал соединений")
         print("  4  Включить / выключить SRTL\n  5  Клиенты · создать, конфигурация, трафик, удалить")
-        print("  6  Запустить / остановить службу\n  7  Перезапустить службу\n  8  Удалить службу\n  9  Проверить обновление и обновить\n  0  Выйти\n")
+        print("  6  Запустить / остановить службу\n  7  Перезапустить службу\n  8  Удалить службу\n  9  Проверить обновление и обновить\n 10  Полный VPN · TUN, DNS, маршрутизация\n  0  Выйти\n")
         choice = ask("Выберите действие", "0")
         try:
             if choice == "0":
@@ -738,6 +813,9 @@ def menu(args):
             elif choice == "9":
                 if online_update(args):
                     return  # Continue only in the newly installed management program.
+            elif choice == "10":
+                print("  TUN направляет интернет-трафик клиентов через VPS.\n  Будут добавлены собственный интерфейс, таблица NAT и IP forwarding.\n  Существующий firewall сохраняется; его правила FORWARD должны разрешать myownvpn0.")
+                change_vpn(yes("Включить полный VPN?", True))
             else:
                 print("  Выберите номер из меню.")
         except (OSError, ValueError, RuntimeError) as exc:
@@ -749,7 +827,7 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description="Myownvpn server · Debian 12/13 · terminal only")
     parser.add_argument("command", nargs="?", default="menu",
-        choices=("menu", "install", "update", "upgrade", "check-update", "status", "doctor", "logs", "start", "stop", "restart", "srtl", "export", "uninstall", "preview", "clients", "client-add", "client-show", "client-delete"))
+        choices=("menu", "install", "update", "upgrade", "check-update", "status", "doctor", "logs", "start", "stop", "restart", "srtl", "export", "uninstall", "preview", "clients", "client-add", "client-show", "client-rotate", "client-delete", "vpn-enable", "vpn-disable"))
     parser.add_argument("--client", help="ID клиента из списка")
     parser.add_argument("--name", help="Имя нового клиента")
     parser.add_argument("value", nargs="?", choices=("on", "off"))
@@ -782,18 +860,22 @@ def main():
         if args.value is None:
             parser.error("для srtl укажите on или off")
         change_srtl(args.value)
+    elif args.command in ("vpn-enable", "vpn-disable"):
+        change_vpn(args.command == "vpn-enable")
     elif args.command == "export":
         export_client(args.output, args.client)
     elif args.command == "clients":
         list_clients()
     elif args.command == "client-add":
-        item = create_client(args.name or ask("Имя клиента", "Мой компьютер"))
-        show_client(item["id"])
-    elif args.command in ("client-show", "client-delete"):
+        display_client(*create_client(args.name or ask("Имя клиента", "Мой компьютер")))
+    elif args.command in ("client-show", "client-rotate", "client-delete"):
         if not args.client:
             parser.error("укажите --client ID из списка myownvpn clients")
         if args.command == "client-show":
             show_client(args.client)
+        elif args.command == "client-rotate":
+            if args.yes or yes("Отозвать старый ключ и выдать новый?"):
+                display_client(*create_client(None, rotate=args.client))
         elif args.yes or yes("Удалить клиента и немедленно отключить его?"):
             delete_client(args.client)
     elif args.command == "logs":

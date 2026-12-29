@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT))  # -I; installed code is root-owned, never service
 from diagnostics import configure, event
 from server.config import ETC, PROTOCOL, load
 from server import clients
+from server import vpn
 from transports import quic_config, serve_tcp, serve_udp, shutdown_channels, tls_server
 from tunnel import VERSION, Server
 
@@ -47,6 +48,9 @@ async def serve(config_path=ETC / "server.json"):
     if len(key) != 64 or any(c not in "0123456789abcdefABCDEF" for c in key):
         raise ValueError("Invalid access-key credential")
     cert, private = credentials / "server-cert.pem", credentials / "server-key.pem"
+    vpn_path = pathlib.Path(config_path).parent / "vpn.json"
+    vpn_config = vpn.load(vpn_path) if vpn_path.exists() else None
+    router = None
     manager = Server(key, tuple(cfg["target"]), cfg["grace"], srtl=cfg["srtl"])
     registry = pathlib.Path(config_path).parent / "clients.json"
     data = clients.load(registry)  # No legacy fallback if the allowlist disappears.
@@ -74,6 +78,8 @@ async def serve(config_path=ETC / "server.json"):
     udp_tasks = set()
     acceptor = waiter = monitor = None
     try:
+        if vpn_config and vpn_config["enabled"]:
+            router = manager.vpn_router = vpn.Router(vpn_config)
         tcp = await serve_tcp(manager, (cfg["listen"], cfg["port"]), tls_server(cert, private))
         if cfg["transport"] != "tcp":
             udp, udp_tasks = await serve_udp(manager, (cfg["listen"], cfg["port"]), quic_config(cert=cert, key=private))
@@ -88,6 +94,8 @@ async def serve(config_path=ETC / "server.json"):
             await acceptor
     finally:
         manager.close()
+        if router:
+            router.close()
         if tcp:
             tcp.close()
             await tcp.wait_closed()

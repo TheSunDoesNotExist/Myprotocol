@@ -89,6 +89,7 @@ class DesktopGuiTests(DesktopServerCase):
         self.app.processEvents()
         self.assertEqual(self.window.pages.widget(0).horizontalScrollBar().maximum(), 0)
         self.window.resize(1200, 900)
+        self.window.routing.setCurrentIndex(1)  # This legacy TCP-forward regression uses a local echo service.
         self.window.local_port.setValue(self.local_port)
         QTest.mouseClick(self.window.connect_button, Qt.MouseButton.LeftButton)
         await self.wait_ui(lambda: self.window.current_snapshot.get("status") == "connected")

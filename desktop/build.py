@@ -50,6 +50,11 @@ def build(rpm=False):
                "--exclude-module", "PySide6.QtQuick", "--exclude-module", "PySide6.QtWebEngineWidgets"]
     if icon:
         command += ["--icon", str(icon)]
+    if os.name == "nt":
+        subprocess.run([sys.executable, str(ROOT / "native/tun-helper/build.py")], cwd=ROOT, check=True)
+        for name in ("MyownvpnTun.exe", "wintun.dll"):
+            # add-data preserves the driver's signed bytes without binary rewriting.
+            command += ["--add-data", str(ROOT / ".local/tun-helper" / name) + os.pathsep + "native"]
     for name in ("aioquic", "cryptography", "certifi", "PySide6-Essentials", "shiboken6"):
         command += ["--copy-metadata", name]
     build_env = dict(os.environ)
@@ -73,6 +78,8 @@ def build(rpm=False):
     shutil.copyfile(ROOT / "desktop/DESIGN.md", bundle / "DESIGN.md")
     licenses = bundle / "licenses"
     licenses.mkdir(exist_ok=True)
+    if os.name == "nt":
+        shutil.copytree(ROOT / ".local/tun-helper/licenses", licenses / "Windows-network", dirs_exist_ok=True)
     for name in ("aioquic", "attrs", "certifi", "cffi", "cryptography", "pycparser", "pylsqpack",
                  "pyOpenSSL", "service-identity", "typing_extensions", "PySide6-Essentials", "shiboken6", "PyInstaller"):
         distribution = importlib.metadata.distribution(name)
@@ -97,16 +104,29 @@ def build(rpm=False):
             for path in sorted(bundle.rglob("*")):
                 if path.is_file():
                     archive.write(path, pathlib.Path("Myownvpn") / path.relative_to(bundle))
+        # Build a single-file client from the same dependencies and signed driver.
+        single = command.copy()
+        single[single.index("--onedir")] = "--onefile"
+        single[single.index("--name") + 1] = artifact.stem
+        single[single.index("--distpath") + 1] = str(out)
+        for source, folder in ((licenses, "licenses"), (bundle / "THIRD_PARTY.md", "."), (bundle / "README.md", ".")):
+            single += ["--add-data", str(source) + os.pathsep + folder]
+        subprocess.run([*single, "--noupx", str(ROOT / "client.py")], cwd=ROOT, env=build_env, check=True)
+        checksum(artifact.with_suffix(".exe"))
     elif rpm:
         artifact = build_rpm(bundle, out)
     else:
         artifact = out / f"Myownvpn-Linux-x86_64-v{VERSION}.tar.gz"
         with tarfile.open(artifact, "w:gz") as archive:
             archive.add(bundle, arcname="Myownvpn")
+    checksum(artifact)
+    return artifact
+
+
+def checksum(artifact):
     digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
     artifact.with_name(artifact.name + ".sha256").write_text(digest + "  " + artifact.name + "\n", encoding="ascii")
     print(str(artifact), "SHA-256", digest)
-    return artifact
 
 
 def build_rpm(bundle, out):

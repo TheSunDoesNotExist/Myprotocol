@@ -48,6 +48,10 @@ class SupersededError(ConnectionError):
     pass
 
 
+class VPNUnavailable(ProtocolError):
+    pass
+
+
 def integer(value, minimum=0):
     if type(value) is not int or not minimum <= value < 2**63:
         raise ProtocolError("invalid integer")
@@ -121,7 +125,7 @@ class Stream:
         self.tx = self.rx = 0
         self.local_fin = self.remote_fin = self.reset = False
         self.fin_delivered = False
-        self.tx_limit = STREAM_WINDOW
+        self.tx_limit = session.stream_window
         self.rx_delivered = 0
         self.rx_buffer = bytearray()
         self.readable = asyncio.Event()
@@ -188,6 +192,9 @@ class Stream:
                 if self.reset:
                     return
                 if not data:
+                    if self.session.mode == "tun":
+                        self.session.close("vpn_device_closed")
+                        return
                     await self.session.enqueue("fin", self.sid, offset=self.tx)
                     self.local_fin = True
                     self.finish()
@@ -202,6 +209,9 @@ class Stream:
         if self.reset:
             return
         self.stop()
+        if self.session.mode == "tun":
+            self.session.close("vpn_packet_error")
+            return
         event("stream_failed", logging.WARNING, session=tag(self.session.sid), stream=self.sid,
               reason="socket_error")
 
@@ -234,8 +244,10 @@ class Stream:
 
 
 class Session:
-    def __init__(self, *, target=None, grace=30, srtl=False):
+    def __init__(self, *, target=None, grace=30, srtl=False, packet_endpoint=None):
         self.target, self.grace = target, grace
+        self.mode = "tun" if packet_endpoint is not None else "forward"
+        self.vpn = None
         self.sid, self.secret = secrets.token_hex(16), secrets.token_hex(32)
         self.transport_id = None
         self.writer = None
@@ -265,7 +277,11 @@ class Session:
         self.sent_on = {}
         self.awaiting_ack_since = None
         self.windows = {}
-        self.rx_queue = asyncio.Queue(FRAME_WINDOW)
+        self.stream_window = 512 * 1024 if self.mode == "tun" else STREAM_WINDOW
+        self.max_frames = 64 if self.mode == "tun" else FRAME_WINDOW
+        self.frame_window = FRAME_WINDOW
+        self.grow_after = 0
+        self.rx_queue = asyncio.Queue(self.max_frames)
         self.incoming = None
         self.ack_sender = None
         self.srtl = SRTL(srtl)
@@ -275,6 +291,10 @@ class Session:
         self.sender = asyncio.create_task(self.send_loop())
         self.timer = asyncio.create_task(self.watchdog())
         self.shaping = asyncio.create_task(self.srtl_loop())
+        if packet_endpoint is not None:
+            self.streams[1] = Stream(self, 1, packet_endpoint, packet_endpoint)
+            self.streams[1].start()
+            self.next_stream = 2
         event("srtl_configured", session=tag(self.sid), srtl=srtl)
 
     def set_srtl(self, enabled):
@@ -339,14 +359,14 @@ class Session:
 
     def advertise_window(self, stream):
         if not self.closed and not stream.reset:
-            self.windows[stream.sid] = stream.rx_delivered + STREAM_WINDOW
+            self.windows[stream.sid] = stream.rx_delivered + self.stream_window
             self.changed.set()
 
     def receive_window(self, frame):
         sid = integer(frame.get("stream"), 1)
         limit = integer(frame.get("limit"))
         stream = self.streams.get(sid)
-        if stream is None or limit < STREAM_WINDOW or limit > stream.tx + STREAM_WINDOW:
+        if stream is None or limit < self.stream_window or limit > stream.tx + self.stream_window:
             raise ProtocolError("invalid stream credit")
         if limit > stream.tx_limit:
             stream.tx_limit = limit
@@ -398,6 +418,8 @@ class Session:
             abort(writer)
             self.writer = None
             self.awaiting_ack_since = None
+            self.frame_window = max(FRAME_WINDOW, self.frame_window // 2)
+            self.grow_after = self.tx_seq
             self.detached_at = time.monotonic()
             self.srtl.last_data = 0
             self.srtl_changed.set()
@@ -439,7 +461,7 @@ class Session:
                 await self.send(dict(type="window", stream=sid, limit=limit))
                 if self.writer is writer and self.windows.get(sid) == limit:
                     del self.windows[sid]
-            while len(self.inflight) < FRAME_WINDOW and not self.pending.empty():
+            while len(self.inflight) < self.frame_window and not self.pending.empty():
                 self.tx_seq += 1
                 self.inflight[self.tx_seq] = dict(self.pending.get_nowait(), seq=self.tx_seq)
                 self.space.set()
@@ -560,6 +582,10 @@ class Session:
                 expected += len(base64.b64decode(acknowledged["data"]))
             if frame.get("stream") != acknowledged["stream"] or frame.get("offset") != expected:
                 raise ProtocolError("ACK stream/offset mismatch")
+            if (self.frame_window < self.max_frames and seq > self.grow_after
+                    and len(self.inflight) >= self.frame_window):
+                self.grow_after = self.tx_seq
+                self.frame_window = min(self.max_frames, self.frame_window + 4)
             for pending_seq in list(self.inflight):
                 if pending_seq <= seq:
                     record = self.inflight.pop(pending_seq)
@@ -623,6 +649,9 @@ class Session:
             return 0
         if stream is None:
             raise ProtocolError("unknown stream")
+        if self.mode == "tun" and kind in ("reset", "fin"):
+            self.close("vpn_peer_closed")
+            return 0
         if kind == "reset":
             event("stream_reset", logging.WARNING, session=tag(self.sid), stream=sid,
                   reason="peer_socket_error")
@@ -639,7 +668,7 @@ class Session:
             if not 0 < len(data) <= CHUNK:
                 raise ProtocolError("invalid data size")
             if not stream.reset:
-                if stream.rx + len(data) > stream.rx_delivered + STREAM_WINDOW:
+                if stream.rx + len(data) > stream.rx_delivered + self.stream_window:
                     raise ProtocolError("stream receive credit exceeded")
                 stream.rx_buffer.extend(data)
                 stream.wake_delivery()
@@ -704,13 +733,14 @@ class Session:
 
 
 class Server:
-    def __init__(self, key, target, grace=30, *, srtl=False):
+    def __init__(self, key, target, grace=30, *, srtl=False, vpn_router=None):
         self.key, self.target, self.grace = key, target, grace
         self.srtl = srtl
         self.sessions = {}
         self.connections = {}
         self.closed = False
         self.clients = None  # None retains the standalone CLI's single-key mode.
+        self.vpn_router = vpn_router
         self.usage = {}
 
     def authenticate(self, key, *, probe=True):
@@ -806,13 +836,24 @@ class Server:
             else:
                 return
             generation = integer(hello.get("generation"), 1)
+            mode = hello.get("mode", "forward")
+            if mode not in ("forward", "tun"):
+                raise ProtocolError("invalid session mode")
+            if mode == "tun" and (type(hello.get("vpn_version")) is not int
+                                  or hello["vpn_version"] != 1 or self.vpn_router is None):
+                await write_frame(writer, dict(type="rejected", reason="vpn_unavailable"))
+                return
             self.collect_usage()
             self.sessions = {sid: s for sid, s in self.sessions.items() if not s.closed}
             sid = hello.get("session")
             if sid is None:
                 if len(self.sessions) >= MAX_SESSIONS:
                     raise ProtocolError("session limit reached")
-                session = Session(target=self.target, grace=self.grace, srtl=self.srtl)
+                packet_endpoint = self.vpn_router.allocate(hashlib.sha256(key.encode("ascii")).hexdigest()) if mode == "tun" else None
+                session = Session(target=self.target if mode == "forward" else None, grace=self.grace,
+                                  srtl=self.srtl, packet_endpoint=packet_endpoint)
+                if packet_endpoint is not None:
+                    session.vpn = packet_endpoint.offer
                 session.client_id = client_id
                 session.client_digest = hashlib.sha256(key.encode("ascii")).hexdigest()
                 self.sessions[session.sid] = session
@@ -822,7 +863,7 @@ class Server:
                     raise ProtocolError("invalid session ID")
                 session = self.sessions.get(sid)
                 secret = hello.get("secret")
-                if (session is None or getattr(session, "client_id", None) != client_id
+                if (session is None or session.mode != mode or getattr(session, "client_id", None) != client_id
                         or (session.detached_at is not None
                         and time.monotonic() - session.detached_at >= session.grace)
                         or not isinstance(secret, str) or not secret.isascii()
@@ -840,9 +881,11 @@ class Server:
             session.generation = generation
             transport_id = secrets.token_hex(16)
             # Respond before attach, so the session cannot send DATA before WELCOME.
-            await write_frame(writer, dict(type="welcome", version=VERSION, session=session.sid,
-                                          secret=session.secret, transport=transport_id,
-                                          generation=generation))
+            welcome = dict(type="welcome", version=VERSION, session=session.sid,
+                           secret=session.secret, transport=transport_id, generation=generation)
+            if session.mode == "tun":
+                welcome["vpn"] = session.vpn
+            await write_frame(writer, welcome)
             ready = await asyncio.wait_for(read_frame(reader), 3)
             if ready != dict(type="ready", generation=generation, transport=transport_id):
                 raise SecurityError("invalid channel confirmation")
@@ -909,6 +952,8 @@ async def connect(session, endpoint, key, context, hostname, *, kind="tcp", quic
             session.next_generation += 1
             generation = session.next_generation
             hello = dict(type="hello", version=VERSION, key=key, generation=generation)
+            if session.mode == "tun":
+                hello.update(mode="tun", vpn_version=1)
             if getattr(session, "established", False):
                 hello.update(session=session.sid, secret=session.secret)
             event("protocol_handshake_started", path=kind, session=tag(session.sid), stage="hello_ready",
@@ -916,6 +961,8 @@ async def connect(session, endpoint, key, context, hostname, *, kind="tcp", quic
             await write_frame(writer, hello)
             reply = await asyncio.wait_for(read_frame(reader), 5)
             if reply["type"] == "rejected":
+                if reply.get("reason") == "vpn_unavailable":
+                    raise VPNUnavailable("server VPN mode unavailable")
                 if reply.get("reason") == "stale_generation":
                     raise SupersededError("connection attempt superseded")
                 raise SecurityError("authentication or generation rejected")
@@ -930,6 +977,18 @@ async def connect(session, endpoint, key, context, hostname, *, kind="tcp", quic
             if getattr(session, "established", False) and (
                     reply["session"] != session.sid or reply["secret"] != session.secret):
                 raise ProtocolError("server changed session identity")
+            if session.mode == "tun":
+                from vpn import PacketError, validate_offer
+                if "vpn" not in reply:
+                    raise VPNUnavailable("server VPN upgrade required")
+                try:
+                    offer = validate_offer(reply["vpn"])
+                except PacketError as exc:
+                    raise ProtocolError("invalid VPN configuration") from exc
+                if session.vpn is not None and session.vpn != offer:
+                    raise ProtocolError("server changed VPN address on resume")
+                session.vpn = offer
+                session.streams[1].writer.configure(offer)
             await write_frame(writer, dict(type="ready", generation=generation,
                                           transport=reply["transport"]))
             ready = await asyncio.wait_for(read_frame(reader), 3)
@@ -1202,6 +1261,8 @@ class AdaptiveClient:
                 await asyncio.sleep(0.05)
         except SecurityError:
             self.session.close("security_verification_failed")
+        except VPNUnavailable:
+            self.session.close("server_vpn_unavailable")
         except ProtocolError as exc:
             self.session.close(str(exc))
         finally:

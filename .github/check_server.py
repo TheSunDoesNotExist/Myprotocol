@@ -37,11 +37,10 @@ async def main():
     registry = ETC / 'clients.json'
     assert registry.stat().st_uid == 0 and registry.stat().st_gid == account.pw_gid
     assert registry.stat().st_mode & 0o777 == 0o640
-    first = clients.load(registry)['clients'][0]
-    first_key = admin.client_key(first)
     with patch.object(admin, 'wait_clients'):
-        second = admin.create_client('Debian second')
-    second_key = admin.client_key(second)
+        first, first_key = admin.create_client('Debian first')
+        second, second_key = admin.create_client('Debian second')
+    assert not (ETC / 'credentials/clients' / first['id']).exists()
     assert first_key != second_key
     health_key = (ETC / 'credentials/health-key').read_text().strip()
     assert health_key not in (first_key, second_key)

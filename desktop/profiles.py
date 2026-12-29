@@ -72,6 +72,7 @@ class Profile:
     srtl: bool = False
     local_port: int = 1080
     transport: str = "auto"
+    routing: str = "forward"
 
     @property
     def address(self):
@@ -133,7 +134,8 @@ def import_fields(server, pem, key, srtl=False, name=None):
         raise ValueError("Неверный сертификат CA") from None
     # Separate credentials on one server must not overwrite each other's vault entry.
     identity = hashlib.sha256((host + ":" + str(port) + ":" + fingerprint + ":" + key).encode()).hexdigest()[:24]
-    return Imported(Profile(identity, name or host, host, port, fingerprint, srtl), pem, key)
+    return Imported(Profile(identity, name or host, host, port, fingerprint, srtl,
+                            routing="tun" if os.name == "nt" else "forward"), pem, key)
 
 
 def import_text(text):
@@ -172,12 +174,14 @@ class Profiles:
         profiles = []
         for item in data:
             try:
+                if os.name == "nt" and isinstance(item, dict) and "routing" not in item:
+                    item = dict(item, routing="tun")
                 profile = Profile(**item)
                 host, port = endpoint(profile.address)
                 self.ca_path(profile)
                 if (host != profile.server or port != profile.port or type(profile.local_port) is not int or
                         not 1024 <= profile.local_port <= 65535 or type(profile.srtl) is not bool or
-                        profile.transport not in ("auto", "tcp", "udp") or not isinstance(profile.name, str) or
+                        profile.transport not in ("auto", "tcp", "udp") or profile.routing not in ("tun", "forward") or not isinstance(profile.name, str) or
                         not 1 <= len(profile.name) <= 80 or not isinstance(profile.ca_sha256, str) or
                         len(profile.ca_sha256) != 64 or any(c not in "0123456789abcdef" for c in profile.ca_sha256)):
                     raise ValueError

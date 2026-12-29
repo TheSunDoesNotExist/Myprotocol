@@ -46,6 +46,9 @@ EVENT_NAMES = {
     "connection_stage_started": "Начало этапа подключения",
     "connection_stage_complete": "Этап подключения завершён",
     "connection_stage_failed": "Ошибка этапа подключения",
+    "vpn_internet": "Проверка интернета через VPN",
+    "vpn_failover": "Переход на резервный сервер",
+    "vpn_network_state": "Состояние защиты сети",
 }
 STAGES = {
     "ca_load": "Загрузка CA", "local_bind": "Локальный порт",
@@ -57,6 +60,23 @@ STAGES = {
 PATH_ERRORS = {"timeout": "тайм-аут", "connection_refused": "соединение отклонено",
                "network_error": "ошибка сети", "protocol_error": "ошибка протокола"}
 ERRORS = {
+    "server_vpn_unavailable": "На сервере не включён полный VPN. Обновите сервер и включите TUN в пункте 10 меню",
+    "vpn_packet_error": "Передача IP-пакетов остановлена. Сохраните журнал; защита сети остаётся включённой",
+    "vpn_device_closed": "Сетевой адаптер закрыт. Подключитесь снова или восстановите обычную сеть",
+    "vpn_peer_closed": "Сервер закрыл VPN. Подключитесь снова или восстановите обычную сеть",
+    "administrator_cancelled": "Для настройки VPN нужны права администратора. Запрос Windows был отменён",
+    "helper_missing": "Сетевой помощник отсутствует. Распакуйте клиент целиком в новую папку",
+    "helper_busy_or_failed": "Сетевой помощник занят или не запустился. Закройте второй экземпляр клиента и повторите",
+    "nested_vpn_unsupported": "Отключите другой VPN перед подключением Myownvpn: его маршрут несовместим с защитой от обхода туннеля",
+    "no_underlay_route": "В Windows нет маршрута к серверу. Проверьте подключение к сети",
+    "address_conflict": "Адрес VPN совпал с адресом другой сети. Измените подсеть TUN на сервере",
+    "windows_required": "Полный VPN через TUN в этой версии доступен для Windows",
+    "network_restore_failed": "Не удалось восстановить обычную сеть. Повторите восстановление с правами администратора",
+    "network_prepare_failed": "Не удалось подготовить маршруты Windows. Откройте журнал и восстановите обычную сеть",
+    "network_activate_failed": "Не удалось включить маршруты или DNS VPN. Защита остаётся включённой; доступно восстановление сети",
+    "network_cleanup_failed": "Не удалось очистить настройки VPN. Повторите восстановление сети",
+    "helper_disconnected": "Связь с сетевым помощником прервана. Подключитесь снова или восстановите обычную сеть",
+    "helper_timeout": "Сетевой помощник не ответил вовремя. Повторите подключение или восстановите обычную сеть",
     "security_verification_failed": "Не прошла проверка сертификата или ключа. Проверьте профиль и журнал",
     "session_expired": "Сессия завершилась. Подключитесь заново, чтобы открыть новый канал",
     "connection_timeout": "Не удалось установить защищённый канал за отведённое время. Проверьте адрес, порт и журнал",
@@ -221,6 +241,7 @@ class Window(QMainWindow):
         self.closing = False
         self.current_snapshot = {}
         self.updating = False
+        self.network_state = "unknown" if (self.store.root / "vpn-locked").exists() else "restored"
         try:
             self.profiles = self.store.load()
             load_error = None
@@ -375,6 +396,22 @@ class Window(QMainWindow):
         grid.addWidget(port_label, 0, 1)
         grid.addWidget(self.transport, 1, 0)
         grid.addWidget(self.local_port, 1, 1)
+        self.routing = QComboBox()
+        self.routing.addItem("Вся Windows · TUN", "tun")
+        self.routing.addItem("Одно TCP-приложение", "forward")
+        if os.name != "nt":
+            self.routing.model().item(0).setEnabled(False)
+        routing_label = label("Направлять трафик", "secondary")
+        routing_label.setBuddy(self.routing)
+        self.routing.setAccessibleName("Режим маршрутизации трафика")
+        self.routing.setCurrentIndex(1)
+        self.routing.currentIndexChanged.connect(self.settings_changed)
+        grid.addWidget(routing_label, 2, 0, 1, 2)
+        grid.addWidget(self.routing, 3, 0, 1, 2)
+        self.backup = QComboBox()
+        self.backup.setAccessibleName("Резервный VPN-сервер")
+        self.backup.setToolTip("При потере связи будет запрошено разрешение Windows для второго сервера")
+        grid.addWidget(self.backup, 4, 0, 1, 2)
         self.srtl = QCheckBox("SRTL · менять размеры пакетов")
         self.srtl.setToolTip("Объединение DATA, ограниченное дополнение размеров и короткий зашифрованный хвост. Настройка сервера независима")
         self.srtl.toggled.connect(self.srtl_changed)
@@ -399,6 +436,12 @@ class Window(QMainWindow):
         self.message = label("Работает с TCP-приложениями через локальный порт", "secondary")
         self.message.setWordWrap(True)
         body.addWidget(self.message)
+        self.network_hint = label("", "secondary")
+        self.network_hint.setWordWrap(True)
+        body.addWidget(self.network_hint)
+        self.recover_button = button("Восстановить сеть Windows", self.recover_network, "quiet")
+        self.recover_button.setToolTip("Удалить маршруты и DNS Myownvpn и снять блокировку обхода VPN. Потребуются права администратора")
+        body.addWidget(self.recover_button, 0, Qt.AlignmentFlag.AlignLeft)
         body.addStretch()
         scroll.setWidget(content)
         self.pages.addWidget(scroll)
@@ -509,13 +552,22 @@ class Window(QMainWindow):
         self.srtl.setChecked(profile.srtl if profile else False)
         self.local_port.setValue(profile.local_port if profile else 1080)
         self.transport.setCurrentIndex(("auto", "tcp", "udp").index(profile.transport) if profile else 0)
+        self.routing.setCurrentIndex(0 if profile and profile.routing == "tun" else 1)
+        self.backup.clear()
+        self.backup.addItem("Без резервного сервера", None)
+        for candidate in self.profiles:
+            if profile and candidate.routing == "tun" and candidate.server != profile.server:
+                self.backup.addItem("Резерв · " + candidate.name + " · " + candidate.address, candidate.id)
+        self.show_fingerprint(profile)
+        self.description.setText("Готов к подключению" if profile else "Вставьте конфигурацию или импортируйте пакет")
+        self.updating = False
+        self.routing_hint()
+        self.update_controls()
+
+    def show_fingerprint(self, profile):
         fingerprint = " ".join(profile.ca_sha256[i:i + 16] for i in range(0, 64, 16)) if profile else ""
         self.certificate.setText("CA SHA-256\n" + fingerprint if profile else "Сертификат проверяется при каждом подключении")
         self.certificate.setToolTip("CA SHA-256: " + profile.ca_sha256 if profile else "")
-        self.description.setText("Готов к подключению" if profile else "Вставьте конфигурацию или импортируйте пакет")
-        self.updating = False
-        self.local_hint.setText(f"TCP-приложение подключается к 127.0.0.1:{self.local_port.value()}")
-        self.update_controls()
 
     def rename_profile(self, item):
         if self.updating or self.engine.running:
@@ -541,9 +593,25 @@ class Window(QMainWindow):
             return
         row = self.profile_list.currentRow()
         self.profiles[row] = replace(self.profile, local_port=self.local_port.value(),
-                                     transport=("auto", "tcp", "udp")[self.transport.currentIndex()])
-        self.local_hint.setText(f"TCP-приложение подключается к 127.0.0.1:{self.local_port.value()}")
+                                     transport=("auto", "tcp", "udp")[self.transport.currentIndex()],
+                                     routing=self.routing.currentData())
+        self.routing_hint()
+        self.update_controls()
         self.persist()
+
+    def routing_hint(self):
+        self.local_hint.setText("Интернет-трафик Windows и DNS идут через VPN. При обрыве доступ вне туннеля блокируется. Настройка требует прав администратора"
+            if self.profile and self.profile.routing == "tun" else
+            f"TCP-приложение подключается к 127.0.0.1:{self.local_port.value()}")
+
+    def recover_network(self):
+        if self.engine.running or self.pending:
+            return
+        self.failed = False
+        self.status.setText("Восстановление сети")
+        self.description.setText("Подтвердите запрос Windows на изменение сетевых настроек")
+        self.engine.recover_network(self.store.root)
+        self.update_controls()
 
     def srtl_changed(self, enabled):
         if self.updating or not self.profile:
@@ -615,9 +683,11 @@ class Window(QMainWindow):
             return
         self.failed = False
         self.show_snapshot(dict(status="connecting"))
+        reserve = next((p for p in self.profiles if p.id == self.backup.currentData()), None) if profile.routing == "tun" else None
+        def credentials(p):
+            return p, self.session_keys.get(p.id) or self.vault.load(p.id), self.store.ca_path(p)
         def load():
-            key = self.session_keys.get(profile.id) or self.vault.load(profile.id)
-            return profile, key, self.store.ca_path(profile)
+            return (*credentials(profile), credentials(reserve) if reserve else None)
         self.pending = ("connect", self.pool.submit(load))
         self.status.setText("Подключение")
         self.description.setText("Доступ к системному хранилищу ключей")
@@ -629,11 +699,24 @@ class Window(QMainWindow):
         self.profile_list.setEnabled(not busy)
         self.import_button.setEnabled(not busy)
         self.paste_button.setEnabled(not busy)
-        self.local_port.setEnabled(not busy and self.profile is not None)
+        self.local_port.setEnabled(not busy and self.profile is not None and self.profile.routing == "forward")
         self.transport.setEnabled(not busy and self.profile is not None)
+        self.backup.setVisible(bool(self.profile and self.profile.routing == "tun" and self.backup.count() > 1))
+        self.backup.setEnabled(not busy)
+        self.routing.setEnabled(not busy and self.profile is not None)
         self.srtl.setEnabled(self.profile is not None and self.pending is None)
-        self.connect_button.setEnabled(self.profile is not None and self.pending is None and not self.engine.stopping)
+        self.connect_button.setEnabled(self.profile is not None and self.pending is None and not self.engine.stopping and not self.engine.recovering)
         self.connect_button.setText("Отключить" if self.engine.running else "Подключить")
+        # Recovery must also work from a new profile directory after a crash.
+        self.recover_button.setVisible(os.name == "nt")
+        self.recover_button.setEnabled(not busy)
+        texts = {"unknown": "Состояние защиты не подтверждено. При необходимости восстановите сеть Windows",
+                 "starting": "Подготовка VPN · подтвердите запрос администратора Windows",
+                 "protected": "Защита включена · устанавливаем защищённый канал",
+                 "active": "Маршруты и DNS VPN включены · обход туннеля блокируется",
+                 "locked": "Защита блокирует обычный доступ в интернет. Подключитесь снова или нажмите «Восстановить сеть Windows»"}
+        self.network_hint.setText(texts.get(self.network_state, ""))
+        self.network_hint.setVisible(bool(self.network_hint.text()))
 
     def poll(self):
         if self.pending and self.pending[1].done():
@@ -671,6 +754,10 @@ class Window(QMainWindow):
                 new_logs = True
             elif kind == "state":
                 self.show_snapshot(data)
+            elif kind == "network":
+                self.network_state = data["status"]
+                if self.network_state == "restored":
+                    self.message.setText("Обычная сеть Windows восстановлена")
             elif kind == "error":
                 self.failed = True
                 self.status.setText("Соединение остановлено")
@@ -683,6 +770,9 @@ class Window(QMainWindow):
                     enabled = self.profile is None or self.profile.transport in ("auto", path)
                     row.show_state(self.current_snapshot.get("paths", {}).get(path, {"disabled": not enabled}), False, stopped=True)
             elif kind == "stopped":
+                if self.profile:
+                    self.context.setText(self.profile.address)
+                    self.show_fingerprint(self.profile)
                 self.engine.stopping = False
                 if not self.failed:
                     self.status.setText("Отключено")
@@ -705,12 +795,27 @@ class Window(QMainWindow):
     def show_snapshot(self, data):
         self.current_snapshot = data
         state = data["status"]
-        self.status.setText({"connecting": "Подключение", "connected": "Канал подключён", "reconnecting": "Переподключение"}[state])
+        if data.get("endpoint"):
+            self.context.setText(data["endpoint"])
+            self.show_fingerprint(next((p for p in self.profiles if p.id == data.get("profile_id")), self.profile))
+        self.status.setText({"checking": "Проверка интернета", "connecting": "Подключение", "connected": "Канал подключён", "reconnecting": "Переподключение"}[state])
         self.status.setStyleSheet(f"color: {ACCENT if state == 'connected' else '#e9eeec'}; background: transparent")
-        if state == "connected":
+        if state == "checking":
+            self.description.setText("Защищённый канал установлен")
+            if data["health"] != "checking":
+                self.status.setText("Интернет не подтверждён")
+            self.message.setText({"dns": "Нет ответа DNS", "https": "Нет ответа HTTPS",
+                "trust_store": "Ошибка хранилища сертификатов Windows",
+                "http_status": "Неожиданный ответ HTTPS", "no_vpn_data": "Нет двустороннего обмена через VPN"
+                }.get(data["health"], "Проверяем DNS и HTTPS через VPN"))
+        elif state == "connected":
+            if data.get("routing") == "tun":
+                self.status.setText("VPN Windows подключён")
             self.description.setText(f"{data.get('path', '').upper()} · сертификат проверен · TLS 1.3")
-            self.message.setText(f"127.0.0.1:{self.local_port.value()} · активных потоков: {data.get('streams', 0)}")
+            self.message.setText("Весь интернет-трафик Windows · DNS: " + ", ".join(data.get("vpn", {}).get("dns", []))
+                if data.get("routing") == "tun" else f"127.0.0.1:{self.local_port.value()} · активных потоков: {data.get('streams', 0)}")
         else:
+            self.message.setText("Ожидание защищённого канала")
             self.description.setText("Сохраняем сессию и ищем рабочий путь" if state == "reconnecting" else "Устанавливаем защищённый канал и проверяем сервер")
         for kind, row in self.path_rows.items():
             enabled = self.profile is None or self.profile.transport in ("auto", kind)

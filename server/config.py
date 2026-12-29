@@ -11,11 +11,12 @@ UNIT = pathlib.Path("/etc/systemd/system/myownvpn.service")
 COMMAND = pathlib.Path("/usr/local/sbin/myownvpn")
 MARKER = "# Managed by Myownvpn Debian installer"
 PROTOCOL = 5
-SERVER_VERSION = "0.3.0"
+SERVER_VERSION = "0.4.0"
 APP_FILES = ("tunnel.py", "transports.py", "http_carrier.py", "selection.py", "diagnostics.py",
-             "srtl.py", "ech_gateway.py", "ip_cert.py", "client_config.py")
+             "srtl.py", "ech_gateway.py", "ip_cert.py", "client_config.py", "vpn.py")
 SERVER_FILES = ("server/admin.py", "server/config.py", "server/runtime.py", "server/identity.py",
-                "server/requirements.lock", "server/README.md", "server/clients.py", "server/updater.py", "server/progress.py")
+                "server/requirements.lock", "server/README.md", "server/clients.py", "server/updater.py", "server/progress.py",
+                "server/vpn.py", "server/network.py")
 
 
 def debian_python():
@@ -68,13 +69,14 @@ def address(host, port):
     return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
 
 
-def unit_text(config):
+def unit_text(config, vpn=False):
     capability = "CAP_NET_BIND_SERVICE" if config["port"] < 1024 else ""
     return f"""{MARKER}
 [Unit]
 Description=Myownvpn secure server (protocol v{PROTOCOL})
 Wants=network-online.target
 After=network-online.target
+{('Requires=myownvpn-network.service' + chr(10) + 'After=myownvpn-network.service') if vpn else ''}
 StartLimitIntervalSec=60
 StartLimitBurst=5
 
@@ -103,7 +105,8 @@ TasksMax=256
 MemoryMax=512M
 NoNewPrivileges=yes
 PrivateTmp=yes
-PrivateDevices=yes
+PrivateDevices={'no' if vpn else 'yes'}
+{('DevicePolicy=closed' + chr(10) + 'DeviceAllow=/dev/net/tun rw') if vpn else ''}
 ProtectSystem=strict
 ProtectHome=yes
 ProtectKernelTunables=yes

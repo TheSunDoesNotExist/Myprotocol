@@ -14,6 +14,7 @@ class PathStats:
     failures: int = 0
     available: bool = False
     measured: float = -math.inf
+    has_sample: bool = False
 
     def update(self, samples=None, now=None):
         self.attempts += 1
@@ -25,7 +26,8 @@ class PathStats:
             return
         rtt = sum(samples) / len(samples)
         jitter = max(samples) - min(samples)
-        alpha = 1 if self.attempts == 1 else 0.25
+        alpha = 0.25 if self.has_sample else 1
+        self.has_sample = True
         self.rtt_ms += alpha * (rtt - self.rtt_ms)
         self.jitter_ms += alpha * (jitter - self.jitter_ms)
 
