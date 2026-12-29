@@ -36,7 +36,7 @@ class ServerInstallerTests(unittest.TestCase):
                 config.debian_python()
 
     def test_config_rejects_unsafe_or_ambiguous_values(self):
-        values = dict(port=[0, 65536, True], public_ips=[["example.org"], ["0.0.0.0"], [1234]],
+        values = dict(port=[0, 65536, True], udp_port=[0, 65536, True, None, "443"], public_ips=[["example.org"], ["0.0.0.0"], [1234]],
                       listen=["0.0.0.0\nExecStart=/bin/sh", "::"], schema=[True, 2],
                       srtl=["false", 0], target=[["localhost", 9000], ["127.0.0.1", True]],
                       grace=[float("nan"), float("inf")])
@@ -46,6 +46,7 @@ class ServerInstallerTests(unittest.TestCase):
                     config.validate(dict(example(), **{key: value}))
 
     def test_systemd_has_no_key_in_environment_and_least_bind_capability(self):
+        self.assertIn("AmbientCapabilities=CAP_NET_BIND_SERVICE", config.unit_text(dict(example(), port=8443, udp_port=443)))
         unit = config.unit_text(example())
         for required in ("User=myownvpn", "LoadCredential=access-key:", "NoNewPrivileges=yes",
                          "ProtectSystem=strict", "LimitCORE=0", " -I "):
@@ -53,6 +54,25 @@ class ServerInstallerTests(unittest.TestCase):
         self.assertNotIn("Environment=", unit)
         self.assertIn("AmbientCapabilities=CAP_NET_BIND_SERVICE", unit)
         self.assertIn("AmbientCapabilities=\n", config.unit_text(dict(example(), port=8443)))
+
+    def test_change_ports_rolls_back_both_files_after_bad_health(self):
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as d:
+            root = pathlib.Path(d)
+            unit = root / "myownvpn.service"
+            original = dict(example(), port=8446)
+            unit.write_text(config.unit_text(original))
+            path = root / "server.json"
+            path.write_text(json.dumps(original))
+            before = path.read_bytes(), unit.read_bytes()
+            with patch.multiple(admin, ETC=root, UNIT=unit), patch.object(admin, "load", return_value=original), \
+                    patch("server.updater.installation_lock", return_value=contextlib.nullcontext()), \
+                    patch.object(admin, "port_check"), patch.object(admin, "run", return_value=argparse.Namespace(returncode=0)), \
+                    patch.object(admin, "health_check", side_effect=[RuntimeError("health"), None]) as health, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(RuntimeError, "health"):
+                    admin.change_ports(443, 8446, assume_yes=True)
+                self.assertEqual(health.call_count, 2)
+                self.assertEqual(before, (path.read_bytes(), unit.read_bytes()))
 
     @unittest.skipIf(os.name == "nt", "POSIX permission bits")
     def test_public_config_mode_survives_private_bootstrap_umask(self):

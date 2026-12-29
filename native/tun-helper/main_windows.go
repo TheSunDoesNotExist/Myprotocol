@@ -41,10 +41,11 @@ type offer struct {
 	MTU     int      `json:"mtu"`
 }
 type command struct {
-	Action string `json:"action"`
-	Server string `json:"server,omitempty"`
-	Port   uint16 `json:"port,omitempty"`
-	Offer  *offer `json:"offer,omitempty"`
+	Action  string `json:"action"`
+	Server  string `json:"server,omitempty"`
+	Port    uint16 `json:"port,omitempty"`
+	UDPPort uint16 `json:"udp_port,omitempty"`
+	Offer   *offer `json:"offer,omitempty"`
 }
 type wire struct {
 	net.Conn
@@ -342,7 +343,7 @@ func runHelper(pipe string, pid uint32) error {
 			}
 			var remote netip.Addr
 			remote, e = publicIP(c.Server)
-			if e == nil && c.Port == 0 {
+			if e == nil && (c.Port == 0 || c.UDPPort == 0) {
 				e = errors.New("invalid port")
 			}
 			if e == nil {
@@ -355,7 +356,7 @@ func runHelper(pipe string, pid uint32) error {
 				e = network("prepare", directory, c.Server, nil)
 			}
 			if e == nil {
-				e = installGuard(app, remote, c.Port, tun.luid)
+				e = installGuard(app, remote, c.Port, c.UDPPort, tun.luid)
 			}
 			if e == nil {
 				prepared = true

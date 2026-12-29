@@ -396,6 +396,18 @@ class Window(QMainWindow):
         grid.addWidget(port_label, 0, 1)
         grid.addWidget(self.transport, 1, 0)
         grid.addWidget(self.local_port, 1, 1)
+        self.tcp_port, self.udp_port = QSpinBox(), QSpinBox()
+        for column, control in enumerate((self.tcp_port, self.udp_port)):
+            title = ("TCP сервера", "UDP сервера")[column]
+            caption = label(title, "secondary")
+            caption.setBuddy(control)
+            control.setAccessibleName(title)
+            control.setRange(1, 65535)
+            control.setKeyboardTracking(False)
+            control.setValue(443)
+            control.valueChanged.connect(self.settings_changed)
+            grid.addWidget(caption, 2, column)
+            grid.addWidget(control, 3, column)
         self.routing = QComboBox()
         self.routing.addItem("Вся Windows · TUN", "tun")
         self.routing.addItem("Одно TCP-приложение", "forward")
@@ -406,12 +418,12 @@ class Window(QMainWindow):
         self.routing.setAccessibleName("Режим маршрутизации трафика")
         self.routing.setCurrentIndex(1)
         self.routing.currentIndexChanged.connect(self.settings_changed)
-        grid.addWidget(routing_label, 2, 0, 1, 2)
-        grid.addWidget(self.routing, 3, 0, 1, 2)
+        grid.addWidget(routing_label, 4, 0, 1, 2)
+        grid.addWidget(self.routing, 5, 0, 1, 2)
         self.backup = QComboBox()
         self.backup.setAccessibleName("Резервный VPN-сервер")
         self.backup.setToolTip("При потере связи будет запрошено разрешение Windows для второго сервера")
-        grid.addWidget(self.backup, 4, 0, 1, 2)
+        grid.addWidget(self.backup, 6, 0, 1, 2)
         self.srtl = QCheckBox("SRTL · менять размеры пакетов")
         self.srtl.setToolTip("Объединение DATA, ограниченное дополнение размеров и короткий зашифрованный хвост. Настройка сервера независима")
         self.srtl.toggled.connect(self.srtl_changed)
@@ -534,7 +546,7 @@ class Window(QMainWindow):
         self.profile_list.clear()
         for profile in self.profiles:
             item = QListWidgetItem(profile.name)
-            item.setToolTip(profile.address + "\nДвойной щелчок — переименовать")
+            item.setToolTip(profile.display_address + "\nДвойной щелчок — переименовать")
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEditable)
             self.profile_list.addItem(item)
         row = next((i for i, p in enumerate(self.profiles) if p.id == selected), 0)
@@ -548,8 +560,10 @@ class Window(QMainWindow):
             return
         self.updating = True
         profile = self.profile
-        self.context.setText(profile.address if profile else "Добавьте сервер, чтобы открыть канал")
+        self.context.setText(profile.display_address if profile else "Добавьте сервер, чтобы открыть канал")
         self.srtl.setChecked(profile.srtl if profile else False)
+        self.tcp_port.setValue(profile.port if profile else 443)
+        self.udp_port.setValue(profile.remote_udp if profile else 443)
         self.local_port.setValue(profile.local_port if profile else 1080)
         self.transport.setCurrentIndex(("auto", "tcp", "udp").index(profile.transport) if profile else 0)
         self.routing.setCurrentIndex(0 if profile and profile.routing == "tun" else 1)
@@ -557,7 +571,7 @@ class Window(QMainWindow):
         self.backup.addItem("Без резервного сервера", None)
         for candidate in self.profiles:
             if profile and candidate.routing == "tun" and candidate.server != profile.server:
-                self.backup.addItem("Резерв · " + candidate.name + " · " + candidate.address, candidate.id)
+                self.backup.addItem("Резерв · " + candidate.name + " · " + candidate.display_address, candidate.id)
         self.show_fingerprint(profile)
         self.description.setText("Готов к подключению" if profile else "Вставьте конфигурацию или импортируйте пакет")
         self.updating = False
@@ -594,7 +608,11 @@ class Window(QMainWindow):
         row = self.profile_list.currentRow()
         self.profiles[row] = replace(self.profile, local_port=self.local_port.value(),
                                      transport=("auto", "tcp", "udp")[self.transport.currentIndex()],
+                                     port=self.tcp_port.value(), udp_port=self.udp_port.value(),
                                      routing=self.routing.currentData())
+        self.context.setText(self.profile.display_address)
+        with QSignalBlocker(self.profile_list):
+            self.profile_list.item(row).setToolTip(self.profile.display_address + "\nДвойной щелчок — переименовать")
         self.routing_hint()
         self.update_controls()
         self.persist()
@@ -699,6 +717,8 @@ class Window(QMainWindow):
         self.profile_list.setEnabled(not busy)
         self.import_button.setEnabled(not busy)
         self.paste_button.setEnabled(not busy)
+        self.tcp_port.setEnabled(not busy and self.profile is not None)
+        self.udp_port.setEnabled(not busy and self.profile is not None)
         self.local_port.setEnabled(not busy and self.profile is not None and self.profile.routing == "forward")
         self.transport.setEnabled(not busy and self.profile is not None)
         self.backup.setVisible(bool(self.profile and self.profile.routing == "tun" and self.backup.count() > 1))
@@ -771,7 +791,7 @@ class Window(QMainWindow):
                     row.show_state(self.current_snapshot.get("paths", {}).get(path, {"disabled": not enabled}), False, stopped=True)
             elif kind == "stopped":
                 if self.profile:
-                    self.context.setText(self.profile.address)
+                    self.context.setText(self.profile.display_address)
                     self.show_fingerprint(self.profile)
                 self.engine.stopping = False
                 if not self.failed:

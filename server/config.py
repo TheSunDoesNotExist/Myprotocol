@@ -11,7 +11,7 @@ UNIT = pathlib.Path("/etc/systemd/system/myownvpn.service")
 COMMAND = pathlib.Path("/usr/local/sbin/myownvpn")
 MARKER = "# Managed by Myownvpn Debian installer"
 PROTOCOL = 5
-SERVER_VERSION = "0.4.0"
+SERVER_VERSION = "0.4.1"
 APP_FILES = ("tunnel.py", "transports.py", "http_carrier.py", "selection.py", "diagnostics.py",
              "srtl.py", "ech_gateway.py", "ip_cert.py", "client_config.py", "vpn.py")
 SERVER_FILES = ("server/admin.py", "server/config.py", "server/runtime.py", "server/identity.py",
@@ -30,7 +30,7 @@ def debian_python():
 
 def validate(data):
     expected = {"schema", "protocol", "public_ips", "listen", "port", "target", "transport", "grace", "srtl"}
-    if (not isinstance(data, dict) or set(data) != expected or type(data["schema"]) is not int or
+    if (not isinstance(data, dict) or set(data) not in (expected, expected | {"udp_port"}) or type(data["schema"]) is not int or
             data["schema"] != 1 or type(data["protocol"]) is not int or data["protocol"] != PROTOCOL):
         raise ValueError("Неподдерживаемый формат server.json. Используйте установщик этой версии.")
     if not isinstance(data["public_ips"], list) or not 1 <= len(data["public_ips"]) <= 16:
@@ -45,6 +45,8 @@ def validate(data):
         raise ValueError("Адрес прослушивания должен соответствовать семейству первого IP.")
     if type(data["port"]) is not int or not 1 <= data["port"] <= 65535:
         raise ValueError("Порт должен быть от 1 до 65535.")
+    if "udp_port" in data and (type(data["udp_port"]) is not int or not 1 <= data["udp_port"] <= 65535):
+        raise ValueError("Порт UDP должен быть от 1 до 65535.")
     if not isinstance(data["target"], list) or len(data["target"]) != 2:
         raise ValueError("Назначение должно содержать IP и порт.")
     if not isinstance(data["target"][0], str):
@@ -69,8 +71,12 @@ def address(host, port):
     return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
 
 
+def transport_port(config, kind):
+    return config.get("udp_port", config["port"]) if kind == "udp" else config["port"]
+
+
 def unit_text(config, vpn=False):
-    capability = "CAP_NET_BIND_SERVICE" if config["port"] < 1024 else ""
+    capability = "CAP_NET_BIND_SERVICE" if config["port"] < 1024 or (config["transport"] == "auto" and transport_port(config, "udp") < 1024) else ""
     return f"""{MARKER}
 [Unit]
 Description=Myownvpn secure server (protocol v{PROTOCOL})

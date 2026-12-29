@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT))
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from ip_cert import generate
-from server.config import load
+from server.config import load, transport_port
 
 
 def validate(ca_path, cert_path, key_path, ips):
@@ -72,7 +72,7 @@ async def health(config, key_path, ca):
     context = tls_client(ca)
     try:
         for kind in (("tcp", "udp") if cfg["transport"] == "auto" else ("tcp",)):
-            await probe(kind, (host, cfg["port"]), key, context, cfg["public_ips"][0],
+            await probe(kind, (host, transport_port(cfg, kind)), key, context, cfg["public_ips"][0],
                         quic_config(ca=ca, hostname=cfg["public_ips"][0]))
     finally:
         await shutdown_channels()

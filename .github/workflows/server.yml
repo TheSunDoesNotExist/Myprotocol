@@ -42,7 +42,7 @@ jobs:
           tar -xzf .local/dist/myownvpn-server-debian13-v5.tar.gz -C /tmp/myownvpn-package --strip-components=1
           umask 077
           printf '%s' 'Disposable-CI-identity-password-2026' > /tmp/myownvpn-test-password
-          bash /tmp/myownvpn-package/install.sh install --yes --public-ip 127.0.0.1 --port 8443 --target 127.0.0.1:9000 --generate-identity --ca-password-file /tmp/myownvpn-test-password --no-start
+          bash /tmp/myownvpn-package/install.sh install --yes --public-ip 127.0.0.1 --port 8443 --udp-port 8446 --target 127.0.0.1:9000 --generate-identity --ca-password-file /tmp/myownvpn-test-password --no-start
           systemd-analyze verify /etc/systemd/system/myownvpn.service
       - name: Verify update preserves existing keys and clients
         run: |

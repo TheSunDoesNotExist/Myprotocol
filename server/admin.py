@@ -21,7 +21,7 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from server.config import APP_FILES, SERVER_FILES, BASE, COMMAND, ETC, MARKER, PROTOCOL, SERVER_VERSION, UNIT, address, debian_python, load, unit_text, validate
+from server.config import APP_FILES, SERVER_FILES, BASE, COMMAND, ETC, MARKER, PROTOCOL, SERVER_VERSION, UNIT, address, debian_python, load, unit_text, validate, transport_port
 from server import clients
 from client_config import encode
 
@@ -154,7 +154,10 @@ def plan(args):
             raise ValueError("Укажите --public-ip с IP сервера.")
         ips = (ask("Публичный IP VPS (несколько — через запятую)") or "").split(",")
     ips = [ip.strip() for ip in ips]
-    port = args.port if args.port is not None else (int(ask("Порт TCP и UDP", "443")) if interactive else 443)
+    port = args.port if args.port is not None else (int(ask("Порт TCP", "443")) if interactive else 443)
+    udp = getattr(args, "udp_port", None)
+    if udp is None and interactive and args.transport == "auto" and args.port is None:
+        udp = int(ask("Порт UDP", str(port)))
     target = args.target or (ask("TCP-назначение, IP:порт", "127.0.0.1:9000") if interactive else "127.0.0.1:9000")
     host, target_port = target.rsplit(":", 1)
     cfg = validate(dict(schema=1, protocol=PROTOCOL, public_ips=ips,
@@ -162,6 +165,8 @@ def plan(args):
         target=[host.strip("[]"), int(target_port)], transport=args.transport,
         grace=30, srtl=args.srtl if args.srtl is not None else
         (yes("Включить SRTL на отправку сервера?") if interactive else False)))
+    if udp is not None:
+        cfg = validate(dict(cfg, udp_port=udp))
     if not args.generate_identity and not all((args.ca, args.cert, args.cert_key)):
         if not interactive:
             raise ValueError("Передайте --ca/--cert/--cert-key или --generate-identity.")
@@ -179,8 +184,8 @@ def plan(args):
 
 def review(cfg):
     banner("Проверка перед установкой")
-    row("Адрес клиента", address(cfg["public_ips"][0], cfg["port"]))
-    row("Прослушивание", address(cfg["listen"], cfg["port"]))
+    show_ports(cfg)
+    row("Прослушивание", cfg["listen"])
     row("TCP-назначение", address(*cfg["target"]))
     row("Транспорт", "TCP + UDP" if cfg["transport"] == "auto" else "TCP")
     row("SRTL сервера", "включён" if cfg["srtl"] else "выключен")
@@ -190,12 +195,25 @@ def review(cfg):
     print("  Firewall, SSH, NAT и системный Python не перенастраиваются.")
 
 
-def port_check(cfg):
+def show_ports(cfg):
+    row("TCP", address(cfg["public_ips"][0], cfg["port"]))
+    if cfg["transport"] == "auto":
+        row("UDP", address(cfg["public_ips"][0], transport_port(cfg, "udp")))
+
+
+def port_check(cfg, previous=None):
     family = socket.AF_INET6 if ":" in cfg["listen"] else socket.AF_INET
     kinds = (socket.SOCK_STREAM, socket.SOCK_DGRAM) if cfg["transport"] == "auto" else (socket.SOCK_STREAM,)
     for kind in kinds:
+        protocol = "udp" if kind == socket.SOCK_DGRAM else "tcp"
+        port = transport_port(cfg, protocol)
+        if previous and port == transport_port(previous, protocol):
+            continue
         with socket.socket(family, kind) as sock:
-            sock.bind((cfg["listen"], cfg["port"]))
+            try:
+                sock.bind((cfg["listen"], port))
+            except OSError as exc:
+                raise OSError(f"{protocol.upper()} {port} недоступен: {exc}") from exc
 
 
 def make_release(source):
@@ -417,7 +435,7 @@ def _install(args, update=False):
     row("Управление", "sudo myownvpn")
     row("Проверка", "sudo myownvpn doctor")
     row("Клиенты", "sudo myownvpn → 5 · создать и скопировать конфигурацию")
-    row("Firewall", f"разрешите входящий {cfg['port']}/tcp" + (f" и {cfg['port']}/udp" if cfg["transport"] == "auto" else ""))
+    row("Firewall", f"разрешите входящий {cfg['port']}/tcp" + (f" и {transport_port(cfg, 'udp')}/udp" if cfg["transport"] == "auto" else ""))
     if (ETC / "backup/ca-key.encrypted.pem").exists():
         print("\n  Зашифрованный ключ CA: /etc/myownvpn/backup/ca-key.encrypted.pem")
         print("  Сохраните его и ca-cert.pem вне VPS. Пароль не записан на сервер.")
@@ -433,7 +451,7 @@ def status(doctor=False):
     cfg = load()
     result = subprocess.run(("systemctl", "is-active", "myownvpn.service"), capture_output=True, text=True)
     row("Служба", result.stdout.strip() or "не запущена")
-    row("Адрес", address(cfg["public_ips"][0], cfg["port"]))
+    show_ports(cfg)
     row("Назначение", address(*cfg["target"]))
     row("SRTL сервера", "включён" if cfg["srtl"] else "выключен")
     row("Доступ клиентов", "отдельные ключи · отзыв без перезапуска")
@@ -567,7 +585,7 @@ def display_client(item, key):
     print("\n  " + item["name"] + " · " + item["id"])
     print("  Скопируйте строку целиком → клиент → Вставить конфигурацию.")
     print("  Сохраните ссылку сейчас. Новый ключ показывается только один раз.\n")
-    print(encode(address(cfg["public_ips"][0], cfg["port"]), (ETC / "ca-cert.pem").read_bytes(), key, item["name"]))
+    print(encode(address(cfg["public_ips"][0], cfg["port"]), (ETC / "ca-cert.pem").read_bytes(), key, item["name"], udp_port=cfg.get("udp_port")))
     print()
 
 
@@ -647,7 +665,8 @@ def export_client(output=None, identity=None):
         item, issued = create_client("Мой компьютер")
     files = {"ca-cert.pem": (ETC / "ca-cert.pem").read_bytes(), "access-key": (issued or client_key(item)).encode()}
     peer = address(cfg["public_ips"][0], cfg["port"])
-    files["client.json"] = (json.dumps(dict(server=peer, protocol=PROTOCOL, ca="ca-cert.pem", srtl_client=False,
+    udp_peer = address(cfg["public_ips"][0], transport_port(cfg, "udp"))
+    files["client.json"] = (json.dumps(dict(server=peer, udp_port=transport_port(cfg, "udp"), protocol=PROTOCOL, ca="ca-cert.pem", srtl_client=False,
                                                  srtl_server=cfg["srtl"]), indent=2) + "\n").encode()
     files["CONNECT.txt"] = f"""Myownvpn · protocol v{PROTOCOL} · IP без SNI
 
@@ -656,11 +675,11 @@ def export_client(output=None, identity=None):
 
 PowerShell, из каталога извлечённого пакета:
 $env:MYVPN_KEY = (Get-Content -LiteralPath ./access-key -Raw).Trim()
-python /path/to/tunnel.py client --server {peer} --ca ./ca-cert.pem
+python /path/to/tunnel.py client --server {peer} --udp-server {udp_peer} --ca ./ca-cert.pem
 
 Linux, из каталога извлечённого пакета:
 export MYVPN_KEY="$(cat ./access-key)"
-python /path/to/tunnel.py client --server {peer} --ca ./ca-cert.pem
+python /path/to/tunnel.py client --server {peer} --udp-server {udp_peer} --ca ./ca-cert.pem
 
 SRTL клиента задаётся независимо: добавьте --srtl или --no-srtl.
 CA private key и server private key в этот архив не входят.
@@ -732,6 +751,55 @@ def online_update(args, *, check_only=False):
     return True
 
 
+def change_ports(tcp=None, udp=None, *, assume_yes=False):
+    from server import vpn
+    from server.updater import installation_lock
+    with installation_lock():
+        old = load()
+        show_ports(old)
+        if tcp is None:
+            tcp = old["port"] if assume_yes else int(ask("Новый порт TCP", str(old["port"])))
+        if old["transport"] == "auto":
+            if udp is None:
+                current = transport_port(old, "udp")
+                udp = current if assume_yes else int(ask("Новый порт UDP", str(current)))
+        elif udp is not None:
+            raise ValueError("На сервере отключён UDP")
+        new = dict(old, port=tcp)
+        if udp is not None:
+            new["udp_port"] = udp
+        new = validate(new)
+        if all(transport_port(old, k) == transport_port(new, k) for k in ("tcp", "udp")):
+            return
+        show_ports(new)
+        if not assume_yes and not yes("Перезапустить Myownvpn и завершить текущие сеансы?"):
+            return
+        path = ETC / "server.json"
+        if path.is_symlink() or UNIT.is_symlink() or MARKER not in UNIT.read_text():
+            raise ValueError("Изменить можно только конфигурацию и службу Myownvpn")
+        active = run(("systemctl", "is-active", "myownvpn.service"), capture=True, check=False).returncode == 0
+        port_check(new, old if active else None)
+        vpn_path = ETC / "vpn.json"
+        enabled = vpn_path.exists() and vpn.load(vpn_path)["enabled"]
+        saved, unit = path.read_bytes(), UNIT.read_bytes()
+        try:
+            atomic_write(path, json.dumps(new, indent=2) + "\n", 0o644)
+            atomic_write(UNIT, unit_text(new, vpn=enabled), 0o644)
+            run(("systemctl", "daemon-reload"))
+            if active:
+                run(("systemctl", "restart", "myownvpn.service"))
+                health_check()
+        except BaseException:
+            atomic_write(path, saved, 0o644)
+            atomic_write(UNIT, unit, 0o644)
+            run(("systemctl", "daemon-reload"))
+            if active:
+                run(("systemctl", "restart", "myownvpn.service"))
+                health_check()
+            raise
+        print("  Порты сохранены. Укажите эти же значения в профиле клиента. Правила firewall не изменялись.")
+
+
 def change_vpn(enabled):
     import pwd
     from server import vpn, network
@@ -788,7 +856,7 @@ def menu(args):
         row("Установка", "есть" if installed else "не выполнена")
         print("\n  1  Установить сервер\n  2  Состояние и проверка\n  3  Журнал соединений")
         print("  4  Включить / выключить SRTL\n  5  Клиенты · создать, конфигурация, трафик, удалить")
-        print("  6  Запустить / остановить службу\n  7  Перезапустить службу\n  8  Удалить службу\n  9  Проверить обновление и обновить\n 10  Полный VPN · TUN, DNS, маршрутизация\n  0  Выйти\n")
+        print("  6  Запустить / остановить службу\n  7  Перезапустить службу\n  8  Удалить службу\n  9  Проверить обновление и обновить\n 10  Полный VPN · TUN, DNS, маршрутизация\n 11  Изменить порты TCP и UDP\n  0  Выйти\n")
         choice = ask("Выберите действие", "0")
         try:
             if choice == "0":
@@ -813,6 +881,8 @@ def menu(args):
             elif choice == "9":
                 if online_update(args):
                     return  # Continue only in the newly installed management program.
+            elif choice == "11":
+                change_ports()
             elif choice == "10":
                 print("  TUN направляет интернет-трафик клиентов через VPS.\n  Будут добавлены собственный интерфейс, таблица NAT и IP forwarding.\n  Существующий firewall сохраняется; его правила FORWARD должны разрешать myownvpn0.")
                 change_vpn(yes("Включить полный VPN?", True))
@@ -827,13 +897,14 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description="Myownvpn server · Debian 12/13 · terminal only")
     parser.add_argument("command", nargs="?", default="menu",
-        choices=("menu", "install", "update", "upgrade", "check-update", "status", "doctor", "logs", "start", "stop", "restart", "srtl", "export", "uninstall", "preview", "clients", "client-add", "client-show", "client-rotate", "client-delete", "vpn-enable", "vpn-disable"))
+        choices=("menu", "install", "update", "upgrade", "check-update", "status", "doctor", "logs", "start", "stop", "restart", "srtl", "export", "uninstall", "preview", "clients", "client-add", "client-show", "client-rotate", "client-delete", "ports", "vpn-enable", "vpn-disable"))
     parser.add_argument("--client", help="ID клиента из списка")
     parser.add_argument("--name", help="Имя нового клиента")
     parser.add_argument("value", nargs="?", choices=("on", "off"))
     parser.add_argument("--source", type=pathlib.Path)
     parser.add_argument("--public-ip", action="append")
-    parser.add_argument("--port", type=int)
+    parser.add_argument("--port", "--tcp-port", type=int)
+    parser.add_argument("--udp-port", type=int)
     parser.add_argument("--target")
     parser.add_argument("--transport", choices=("auto", "tcp"), default="auto")
     parser.add_argument("--srtl", action=argparse.BooleanOptionalAction, default=None)
@@ -860,6 +931,8 @@ def main():
         if args.value is None:
             parser.error("для srtl укажите on или off")
         change_srtl(args.value)
+    elif args.command == "ports":
+        change_ports(args.port, args.udp_port, assume_yes=args.yes)
     elif args.command in ("vpn-enable", "vpn-disable"):
         change_vpn(args.command == "vpn-enable")
     elif args.command == "export":

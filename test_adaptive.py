@@ -442,7 +442,7 @@ class AdaptiveTests(unittest.IsolatedAsyncioTestCase):
         try:
             with patch("tunnel.probe", side_effect=failed_probe):
                 task = asyncio.create_task(controller.run())
-                await base.eventually(lambda: controller.active == "udp", timeout=7)
+                await base.eventually(lambda: controller.active == "udp", timeout=3)
                 self.assertTrue(session.established)
                 self.assertIsNotNone(self.manager.sessions.get(session.sid))
                 self.assertEqual(session.writer.kind, "udp")

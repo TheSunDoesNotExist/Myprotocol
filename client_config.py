@@ -17,9 +17,15 @@ def _object(pairs):
     return result
 
 
-def encode(server, ca, key, name):
-    raw = json.dumps(dict(schema=1, protocol=5, server=server, ca=ca.decode("ascii"),
-                         key=key, name=name, srtl=False), ensure_ascii=True, separators=(",", ":")).encode()
+def encode(server, ca, key, name, *, udp_port=None):
+    cfg = dict(schema=1, protocol=5, server=server, ca=ca.decode("ascii"),
+                         key=key, name=name, srtl=False)
+    if udp_port is not None:
+        if type(udp_port) is not int or not 1 <= udp_port <= 65535:
+            raise ValueError("Неверный порт UDP")
+        if udp_port != int(server.rsplit(":", 1)[1]):
+            cfg["udp_port"] = udp_port
+    raw = json.dumps(cfg, ensure_ascii=True, separators=(",", ":")).encode()
     token = PREFIX + base64.urlsafe_b64encode(raw).decode().rstrip("=")
     if len(token) > LIMIT:
         raise ValueError("Конфигурация слишком большая")
@@ -38,7 +44,8 @@ def decode(text):
             raise ValueError
         raw = base64.b64decode(payload + "=" * (-len(payload) % 4), altchars=b"-_", validate=True)
         cfg = json.loads(raw, object_pairs_hook=_object)
-        if (not isinstance(cfg, dict) or set(cfg) != {"schema", "protocol", "server", "ca", "key", "name", "srtl"}
+        if (not isinstance(cfg, dict) or set(cfg) - {"udp_port"} != {"schema", "protocol", "server", "ca", "key", "name", "srtl"}
+                or ("udp_port" in cfg and (type(cfg["udp_port"]) is not int or not 1 <= cfg["udp_port"] <= 65535))
                 or type(cfg["schema"]) is not int or cfg["schema"] != 1
                 or type(cfg["protocol"]) is not int or cfg["protocol"] != 5
                 or type(cfg["srtl"]) is not bool or not isinstance(cfg["name"], str)

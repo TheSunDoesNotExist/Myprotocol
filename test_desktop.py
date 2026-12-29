@@ -44,6 +44,18 @@ def make_package(path, ca, *, server="127.0.0.1:8443", key="a" * 64, extra=None,
 
 
 class ClientProfileTests(unittest.TestCase):
+    def test_independent_remote_ports_roundtrip(self):
+        from client_config import encode
+        from desktop.profiles import import_text
+        legacy = import_text(encode("127.0.0.1:443", self.ca, "a" * 64, "test"))
+        self.assertEqual(legacy.profile.remote_udp, 443)
+        profile = import_text(encode("127.0.0.1:443", self.ca, "a" * 64, "test", udp_port=8446)).profile
+        self.assertEqual(profile.endpoints, {"tcp": ("127.0.0.1", 443), "udp": ("127.0.0.1", 8446)})
+        store = Profiles(self.root)
+        store.save([profile])
+        self.assertEqual(store.load(), [profile])
+        self.assertEqual(replace(profile, transport="udp").endpoints, {"udp": ("127.0.0.1", 8446)})
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(dir=ROOT)
         self.root = pathlib.Path(self.temp.name)

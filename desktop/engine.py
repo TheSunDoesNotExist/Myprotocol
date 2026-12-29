@@ -166,12 +166,12 @@ class Engine:
         for index, choice in enumerate(choices):
             if self.stopping:
                 return
-            self.publish("state", dict(status="connecting", endpoint=choice[0].address, profile_id=choice[0].id))
+            self.publish("state", dict(status="connecting", endpoint=choice[0].display_address, profile_id=choice[0].id))
             reason = await self.serve(*choice, fallback=index + 1 < len(choices))
             if not reason or self.stopping:
                 return
             self.results[choice[0].id] = (time.monotonic(), float("inf"))
-            event("vpn_failover", reason=reason, previous=choice[0].address, endpoint=choices[index+1][0].address)
+            event("vpn_failover", reason=reason, previous=choice[0].display_address, endpoint=choices[index+1][0].display_address)
 
     async def serve(self, profile, key, ca, fallback=False):
         from cryptography import x509
@@ -192,7 +192,7 @@ class Engine:
         self.stop_event = asyncio.Event()
         if self.stopping:
             self.stop_event.set()
-        endpoints = {kind: (profile.server, profile.port) for kind in ("tcp", "udp") if profile.transport in ("auto", kind)}
+        endpoints = profile.endpoints
         bridge = None
         if profile.routing == "tun":
             from desktop.windows_tun import WindowsTun
@@ -225,7 +225,7 @@ class Engine:
                     local = await asyncio.start_server(session.accept_local, "127.0.0.1", profile.local_port, limit=CHUNK)
             runner = asyncio.create_task(controller.run())
             waiter = asyncio.create_task(self.stop_event.wait())
-            event("client_started", endpoint=profile.address, local_endpoint=f"127.0.0.1:{profile.local_port}" if not bridge else None, mode=profile.routing)
+            event("client_started", endpoint=profile.display_address, local_endpoint=f"127.0.0.1:{profile.local_port}" if not bridge else None, mode=profile.routing)
             while not self.stop_event.is_set() and not session.closed and not runner.done():
                 now = time.monotonic()
                 alive = session.writer is not None and controller.runner is not None and not controller.runner.done()
@@ -245,7 +245,7 @@ class Engine:
                         probe = None
                         failures = 0 if health == "online" else failures + 1
                         due = now + (60 if not failures else 10)
-                        event("vpn_internet", endpoint=profile.address, path=controller.active,
+                        event("vpn_internet", endpoint=profile.display_address, path=controller.active,
                               reason=health, duration_ms=duration, failures=failures)
                         if not failures:
                             stat = controller.selector.stats.get(controller.active)
@@ -255,7 +255,7 @@ class Engine:
                     if alive and not probe and now >= due:
                         probe = asyncio.create_task(verify(session))
                 elapsed = max(.001, now - previous_time)
-                self.publish("state", dict(endpoint=profile.address, profile_id=profile.id, health=health,
+                self.publish("state", dict(endpoint=profile.display_address, profile_id=profile.id, health=health,
                     status="connected" if alive and (not bridge or health == "online") else "checking" if alive else "reconnecting" if session.connected_once else "connecting",
                     path=controller.active if alive else None, tx_bytes=session.tx_bytes, rx_bytes=session.rx_bytes,
                     tx_rate=max(0, session.tx_bytes - previous_tx) / elapsed,

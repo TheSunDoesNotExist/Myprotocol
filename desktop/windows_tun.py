@@ -236,7 +236,7 @@ class WindowsTun:
         await self.open()
         # This marker is a UI hint, not an authority for privileged recovery.
         write_private(self.marker, b"1\n")
-        await self.command("prepare", server=profile.server, port=profile.port)
+        await self.command("prepare", server=profile.server, port=profile.port, udp_port=profile.remote_udp)
         await self.expect("protected")
         self.prepared = True
         self.notice("protected")

@@ -80,7 +80,7 @@ async def main():
     async def attach(key, kind):
         session = Session()
         sessions.append(session)
-        reader, writer = await connect(session, ('127.0.0.1', 8443), key, context, '127.0.0.1', kind=kind, quic=quic)
+        reader, writer = await connect(session, ('127.0.0.1', 8446 if kind == 'udp' else 8443), key, context, '127.0.0.1', kind=kind, quic=quic)
         readers.append(asyncio.create_task(session.run_transport(reader, writer)))
         local = await asyncio.start_server(session.accept_local, '127.0.0.1', 0)
         local_servers.append(local)
@@ -106,7 +106,7 @@ async def main():
             trial = Session()
             sessions.append(trial)
             try:
-                await connect(trial, ('127.0.0.1', 8443), first_key, context, '127.0.0.1', kind=kind, quic=quic)
+                await connect(trial, ('127.0.0.1', 8446 if kind == 'udp' else 8443), first_key, context, '127.0.0.1', kind=kind, quic=quic)
             except SecurityError:
                 pass
             else:

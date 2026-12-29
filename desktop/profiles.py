@@ -73,6 +73,25 @@ class Profile:
     local_port: int = 1080
     transport: str = "auto"
     routing: str = "forward"
+    udp_port: int | None = None
+
+    def __post_init__(self):
+        for port in (self.port, self.remote_udp):
+            if type(port) is not int or not 1 <= port <= 65535:
+                raise ValueError("Неверный порт сервера")
+
+    @property
+    def remote_udp(self):
+        return self.port if self.udp_port is None else self.udp_port
+
+    @property
+    def endpoints(self):
+        return {k: (self.server, port) for k, port in (("tcp", self.port), ("udp", self.remote_udp))
+                if self.transport in ("auto", k)}
+
+    @property
+    def display_address(self):
+        return self.address if self.port == self.remote_udp else f"{self.server} · TCP {self.port} · UDP {self.remote_udp}"
 
     @property
     def address(self):
@@ -110,13 +129,13 @@ def import_package(path):
         if not isinstance(cfg, dict) or type(cfg.get("protocol")) is not int or cfg["protocol"] != 5 or cfg.get("ca") != "ca-cert.pem":
             raise ValueError("Нужен клиентский пакет протокола v5")
         return import_fields(cfg.get("server"), files["ca-cert.pem"],
-                             files["access-key"].decode("ascii").strip(), cfg.get("srtl_client", False))
+                             files["access-key"].decode("ascii").strip(), cfg.get("srtl_client", False), udp_port=cfg.get("udp_port"))
     except (tarfile.TarError, gzip.BadGzipFile, zlib.error, EOFError, UnicodeError, KeyError,
             RecursionError, x509.ExtensionNotFound, x509.DuplicateExtension):
         raise ValueError("Не удалось прочитать клиентский пакет v5") from None
 
 
-def import_fields(server, pem, key, srtl=False, name=None):
+def import_fields(server, pem, key, srtl=False, name=None, udp_port=None):
     host, port = endpoint(server)
     key = valid_key(key)
     if type(srtl) is not bool:
@@ -135,13 +154,13 @@ def import_fields(server, pem, key, srtl=False, name=None):
     # Separate credentials on one server must not overwrite each other's vault entry.
     identity = hashlib.sha256((host + ":" + str(port) + ":" + fingerprint + ":" + key).encode()).hexdigest()[:24]
     return Imported(Profile(identity, name or host, host, port, fingerprint, srtl,
-                            routing="tun" if os.name == "nt" else "forward"), pem, key)
+                            routing="tun" if os.name == "nt" else "forward", udp_port=udp_port), pem, key)
 
 
 def import_text(text):
     cfg = decode(text)
     try:
-        return import_fields(cfg["server"], cfg["ca"].encode("ascii"), cfg["key"], cfg["srtl"], cfg["name"])
+        return import_fields(cfg["server"], cfg["ca"].encode("ascii"), cfg["key"], cfg["srtl"], cfg["name"], cfg.get("udp_port"))
     except (UnicodeError, ValueError, TypeError):
         raise ValueError("Неверные адрес, ключ или сертификат в конфигурации. Создайте её заново на сервере") from None
 

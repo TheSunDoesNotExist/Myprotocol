@@ -942,12 +942,20 @@ class Server:
                              return_exceptions=True)
 
 
-async def connect(session, endpoint, key, context, hostname, *, kind="tcp", quic=None):
+async def connect(session, endpoint, key, context, hostname, *, kind="tcp", quic=None, initial_gate=None):
     started = time.monotonic()
-    event("connect_attempt", path=kind, session=tag(session.sid),
+    event("connect_attempt", path=kind, session=tag(session.sid), endpoint=format_address(endpoint),
           resumed=getattr(session, "established", False))
     reader, writer = await open_channel(kind, endpoint, context, hostname, quic, key=key)
+    acquired = False
     try:
+        # Both secure carriers may negotiate concurrently. Only one may send
+        # HELLO and obtain a new session/lease at a time.
+        if initial_gate is not None:
+            await initial_gate.acquire()
+            acquired = True
+            if session.closed or session.connected_once:
+                raise SupersededError("initial session already decided")
         with connection_stage(kind, "hello_ready"):
             session.next_generation += 1
             generation = session.next_generation
@@ -1011,6 +1019,9 @@ async def connect(session, endpoint, key, context, hostname, *, kind="tcp", quic
     except BaseException:
         abort(writer)
         raise
+    finally:
+        if acquired:
+            initial_gate.release()
 
 
 async def reconnect(session, endpoint, key, context, hostname):
@@ -1136,7 +1147,7 @@ class AdaptiveClient:
                 return True
             return await self.switch_locked(kind, reason)
 
-    async def switch_locked(self, kind, reason):
+    async def switch_locked(self, kind, reason, *, initial_gate=None):
         if kind in self.quarantined:
             return False
         previous = self.active
@@ -1144,7 +1155,8 @@ class AdaptiveClient:
               session=tag(self.session.sid))
         try:
             reader, writer = await connect(self.session, self.endpoints[kind], self.key,
-                                           self.context, self.hostname, kind=kind, quic=self.quic)
+                                           self.context, self.hostname, kind=kind, quic=self.quic,
+                                           initial_gate=initial_gate)
         except SecurityError as exc:
             self.quarantine(kind, exc)
             return False
@@ -1152,6 +1164,8 @@ class AdaptiveClient:
             self.failures[kind] = dict(reason="protocol_error", **error_metadata(exc, "hello_ready"))
             raise
         except SupersededError:
+            if initial_gate is not None:
+                return False
             self.retry_at = time.monotonic() + 0.25
             event("connect_superseded", path=kind, reason="newer_attempt")
             return False
@@ -1181,6 +1195,30 @@ class AdaptiveClient:
 
     async def establish(self):
         """Attempt actual authenticated session setup, independently of probe scores."""
+        candidates = [k for k in self.endpoints if k not in self.quarantined]
+        if not self.session.connected_once and len(candidates) > 1:
+            async with self.switch_lock:
+                if self.session.closed or self.session.connected_once:
+                    return self.session.writer is not None
+                gate = asyncio.Lock()
+
+                async def attempt(kind):
+                    # Preserve the legacy forwarder's small preference for TCP.
+                    if self.session.mode == "forward" and kind != self.preferred:
+                        await asyncio.sleep(.1)
+                    return await self.switch_locked(kind, "initial_connection", initial_gate=gate)
+
+                tasks = [asyncio.create_task(attempt(k)) for k in candidates]
+                try:
+                    for finished in asyncio.as_completed(tasks):
+                        if await finished:
+                            return True
+                finally:
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                self.retry_at = time.monotonic() + .5
+                return False
         for kind in (self.preferred, *[k for k in self.endpoints if k != self.preferred]):
             if self.session.closed:
                 return False

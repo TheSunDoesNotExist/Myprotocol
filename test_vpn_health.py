@@ -45,8 +45,8 @@ class HealthTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_failover_once_and_prefer_recent_success(self):
         engine = Engine()
-        first = (SimpleNamespace(id="1", address="a"), "key1", "ca1")
-        other = (SimpleNamespace(id="2", address="b"), "key2", "ca2")
+        first = (SimpleNamespace(id="1", display_address="a"), "key1", "ca1")
+        other = (SimpleNamespace(id="2", display_address="b"), "key2", "ca2")
         engine.serve = AsyncMock(side_effect=["connection_timeout", None])
         await engine.run_profiles(first, other)
         self.assertEqual([c.args for c in engine.serve.await_args_list], [first, other])
@@ -58,8 +58,8 @@ class HealthTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_security_failure_never_tries_other_credentials(self):
         engine = Engine()
-        first = (SimpleNamespace(id="1", address="a"), "key1", "ca1")
-        other = (SimpleNamespace(id="2", address="b"), "key2", "ca2")
+        first = (SimpleNamespace(id="1", display_address="a"), "key1", "ca1")
+        other = (SimpleNamespace(id="2", display_address="b"), "key2", "ca2")
         engine.serve = AsyncMock(side_effect=SecurityError("CA fingerprint mismatch"))
         with self.assertRaises(SecurityError):
             await engine.run_profiles(first, other)

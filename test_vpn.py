@@ -129,6 +129,34 @@ class MemoryRouter:
 
 
 class VPNTunnelTests(unittest.IsolatedAsyncioTestCase):
+    async def test_parallel_tun_start_creates_one_lease(self):
+        from unittest.mock import patch
+        from tunnel import AdaptiveClient
+        from transports import open_channel, serve_udp, quic_config
+        udp, tasks = await serve_udp(self.server, ("127.0.0.1", 0),
+            quic_config(cert=self.files["server-cert.pem"], key=self.files["server-key.pem"]))
+        endpoints = {"tcp": self.address, "udp": udp._transport.get_extra_info("sockname")[:2]}
+        client = AdaptiveClient(self.session, endpoints, "a" * 64, self.context, "127.0.0.1",
+            quic_config(ca=self.files["ca-cert.pem"], hostname="127.0.0.1"))
+        barrier = asyncio.Barrier(2)
+        async def simultaneous(*args, **kwargs):
+            channel = await open_channel(*args, **kwargs)
+            await barrier.wait()
+            return channel
+        try:
+            with patch("tunnel.open_channel", side_effect=simultaneous):
+                self.assertTrue(await asyncio.wait_for(client.establish(), 5))
+            self.runner = client.runner
+            self.assertEqual(len(self.router.peers), 1)
+            self.assertEqual(self.session.next_generation, 1)
+            self.peer.feed(ip_packet())
+            self.assertEqual(await asyncio.wait_for(self.router.packets.get(), 3), ip_packet())
+        finally:
+            await udp.aclose()
+            for task in list(tasks):
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     async def asyncSetUp(self):
         root = pathlib.Path(__file__).resolve().parent / ".local"
         root.mkdir(exist_ok=True)

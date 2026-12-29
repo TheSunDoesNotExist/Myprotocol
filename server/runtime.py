@@ -10,7 +10,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))  # -I; installed code is root-owned, never service-writable.
 
 from diagnostics import configure, event
-from server.config import ETC, PROTOCOL, load
+from server.config import ETC, PROTOCOL, load, transport_port
 from server import clients
 from server import vpn
 from transports import quic_config, serve_tcp, serve_udp, shutdown_channels, tls_server
@@ -62,7 +62,7 @@ async def serve(config_path=ETC / "server.json"):
     def reload_srtl():
         try:
             updated = load(config_path)
-            if any(updated[k] != cfg[k] for k in cfg if k != "srtl"):
+            if any(updated.get(k) != cfg.get(k) for k in set(cfg) | set(updated) if k != "srtl"):
                 event("configuration_reload_rejected", reason="restart_required")
                 return
             manager.set_srtl(updated["srtl"])
@@ -82,7 +82,7 @@ async def serve(config_path=ETC / "server.json"):
             router = manager.vpn_router = vpn.Router(vpn_config)
         tcp = await serve_tcp(manager, (cfg["listen"], cfg["port"]), tls_server(cert, private))
         if cfg["transport"] != "tcp":
-            udp, udp_tasks = await serve_udp(manager, (cfg["listen"], cfg["port"]), quic_config(cert=cert, key=private))
+            udp, udp_tasks = await serve_udp(manager, (cfg["listen"], transport_port(cfg, "udp")), quic_config(cert=cert, key=private))
         event("server_started", mode=cfg["transport"], srtl=cfg["srtl"], tls="TLSv1.3")
         acceptor = asyncio.create_task(tcp.serve_forever())
         waiter = asyncio.create_task(stop.wait())

@@ -108,11 +108,11 @@ func clearRules(s *wf.Session) error {
 	return nil
 }
 
-func installGuard(app string, remote netip.Addr, port uint16, luid uint64) error {
-	return withGuardTransaction(func(s *wf.Session) error { return replaceRules(s, app, remote, port, luid) })
+func installGuard(app string, remote netip.Addr, tcpPort, udpPort uint16, luid uint64) error {
+	return withGuardTransaction(func(s *wf.Session) error { return replaceRules(s, app, remote, tcpPort, udpPort, luid) })
 }
 
-func replaceRules(s *wf.Session, app string, remote netip.Addr, port uint16, luid uint64) error {
+func replaceRules(s *wf.Session, app string, remote netip.Addr, tcpPort, udpPort uint16, luid uint64) error {
 	// These stable IDs are only ever removed by explicit recovery/disconnect.
 	providers, err := s.Providers()
 	if err != nil {
@@ -187,7 +187,7 @@ func replaceRules(s *wf.Session, app string, remote netip.Addr, port uint16, lui
 		}
 		v4 := layer == wf.LayerALEAuthConnectV4 || layer == wf.LayerALEAuthRecvAcceptV4
 		if remote.Is4() == v4 {
-			for _, proto := range []uint8{6, 17} {
+			for proto, port := range map[uint8]uint16{6: tcpPort, 17: udpPort} {
 				if err = add(layer, wf.ActionPermit, 20, eq(wf.FieldALEAppID, appID), eq(wf.FieldIPRemoteAddress, remote), eq(wf.FieldIPRemotePort, port), eq(wf.FieldIPProtocol, proto)); err != nil {
 					return err
 				}
